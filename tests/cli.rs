@@ -113,3 +113,33 @@ fn target_rejects_non_loopback_and_decorations() {
 fn prints_usage() {
     assert!(usage_text().starts_with("Usage: porthmeus [options] command [args ...]"));
 }
+
+#[test]
+fn ignore_takes_a_comma_separated_port_list() {
+    let outcome = parse_config(&args(&["-ignore", "4774,9229", "vp", "dev"])).expect("parses");
+    let ParseOutcome::Config(config) = outcome else {
+        panic!("expected config");
+    };
+    assert_eq!(config.ignore, vec![4774, 9229]);
+    let error = parse_config(&args(&["-ignore", "4774,nope", "vp", "dev"])).expect_err("rejected");
+    assert!(error.contains("invalid ignored port"));
+}
+
+#[test]
+fn ignore_list_is_sorted_and_deduplicated() {
+    let outcome = parse_config(&args(&["-ignore", "9229,4774", "vp", "dev"])).expect("parses");
+    let ParseOutcome::Config(config) = outcome else {
+        panic!("expected config");
+    };
+    assert_eq!(config.ignore, vec![4774, 9229]);
+}
+
+#[test]
+fn ipv6_target_keeps_its_brackets() {
+    let outcome = parse_config(&args(&["-target", "http://[::1]:5174"])).expect("parses");
+    let ParseOutcome::Config(config) = outcome else {
+        panic!("expected config");
+    };
+    let target = config.target.expect("target");
+    assert_eq!(target.url(), "http://[::1]:5174");
+}

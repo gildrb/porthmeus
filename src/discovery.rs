@@ -83,13 +83,16 @@ pub fn describe(probes: &[Probe]) -> String {
 /// a helper on the same process (Node's inspector) can listen before the dev
 /// server does. The runner takes a sole such listener at the deadline
 /// (`target`). Returns Pending while nothing is selectable.
-pub fn discover_target(root_pid: u32) -> Result<Discovery, String> {
+pub fn discover_target(root_pid: u32, ignore: &[u16]) -> Result<Discovery, String> {
     let owned = owned_processes(root_pid);
     if owned.is_empty() {
         return Ok(Discovery::Pending(Vec::new()));
     }
     let pids: Vec<u32> = owned.iter().map(|process| process.pid).collect();
-    let listeners = loopback_listeners(&pids)?;
+    let listeners: Vec<LoopbackListener> = loopback_listeners(&pids)?
+        .into_iter()
+        .filter(|listener| !is_ignored(&listener.address, ignore))
+        .collect();
     let probes = probe_listeners(shallowest(&owned, listeners));
     let ready: Vec<&Probe> = probes.iter().filter(|probe| probe.ready()).collect();
     match ready.as_slice() {
@@ -101,6 +104,16 @@ pub fn discover_target(root_pid: u32) -> Result<Discovery, String> {
                 "multiple child HTTP listeners found: {addresses:?}; select one with --target"
             ))
         }
+    }
+}
+
+/// Whether the listener's port is on the ignore list. A plugin's helper
+/// server (an MCP endpoint, an inspector) answers `GET /` too and can bind
+/// before the app does, so the app's port is the one the list leaves behind.
+fn is_ignored(address: &str, ignore: &[u16]) -> bool {
+    match split_host_port(address) {
+        Ok((_, port)) => u16::try_from(port).is_ok_and(|port| ignore.contains(&port)),
+        Err(_) => false,
     }
 }
 
@@ -224,19 +237,21 @@ fn parse_address(address: &str) -> std::net::SocketAddr {
         .unwrap_or_else(|| "127.0.0.1:0".parse().expect("valid fallback address"))
 }
 
+/// Splits a listener address into host and port. An IPv6 host keeps its
+/// brackets, so the target URL and the `host:port` the bridge dials stay
+/// valid without a second formatting rule.
 fn split_host_port(address: &str) -> Result<(String, u32), String> {
     if let Some(inner) = address.strip_prefix('[') {
         let Some(close) = inner.find(']') else {
             return Err(format!("invalid listener address {address:?}"));
         };
-        let host = inner[..close].to_string();
         let port = inner[close + 1..]
             .strip_prefix(':')
             .ok_or_else(|| format!("invalid listener address {address:?}"))?;
         let port: u32 = port
             .parse()
             .map_err(|_| format!("invalid listener port {address:?}"))?;
-        return Ok((host, port));
+        return Ok((format!("[{}]", &inner[..close]), port));
     }
     let Some(colon) = address.rfind(':') else {
         return Err(format!("invalid listener address {address:?}"));

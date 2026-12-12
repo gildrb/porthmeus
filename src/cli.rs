@@ -23,6 +23,9 @@ pub struct Config {
     pub target: Option<TargetUrl>,
     pub version: bool,
     pub timeout: Duration,
+    /// Ports discovery never selects: helper servers a plugin starts (an MCP
+    /// endpoint, an inspector) answer `GET /` too, and the app must win.
+    pub ignore: Vec<u16>,
 }
 
 #[derive(Debug)]
@@ -151,14 +154,15 @@ fn parse_target(value: &str) -> Result<TargetUrl, String> {
     if authority.is_empty() || authority.contains('@') {
         return Err(rejected());
     }
+    // An IPv6 host keeps its brackets: the stored host is spliced into a URL
+    // and into a `host:port` authority, and both need them.
     let (host_text, port) = if let Some(inner) = authority.strip_prefix('[') {
         let close = inner
             .find(']')
             .ok_or_else(|| format!("invalid IPv6 address in {value:?}"))?;
-        let host = &inner[..close];
         let after = &inner[close + 1..];
         let port_text = after.strip_prefix(':').ok_or_else(rejected)?;
-        (host, Some(port_text))
+        (&authority[..close + 2], Some(port_text))
     } else if let Some(colon) = authority.rfind(':') {
         (&authority[..colon], Some(&authority[colon + 1..]))
     } else {
@@ -212,6 +216,7 @@ pub fn parse_config(args: &[String]) -> Result<ParseOutcome, String> {
     let mut target: Option<TargetUrl> = None;
     let mut version = false;
     let mut timeout = Duration::from_secs(30);
+    let mut ignore: Vec<u16> = parse_ports(&std::env::var("PORTHMEUS_IGNORE").unwrap_or_default())?;
     let mut help = false;
     let mut parser = FlagParser::new(args);
     loop {
@@ -221,6 +226,7 @@ pub fn parse_config(args: &[String]) -> Result<ParseOutcome, String> {
                 "https" => https_port = Some(parse_port(&value)?),
                 "tailscale-cli" => tailscale_cli = Some(value),
                 "target" => target = Some(parse_target(&value)?),
+                "ignore" => ignore.extend(parse_ports(&value)?),
                 "timeout" => {
                     timeout = parse_duration(&value)?;
                     if timeout.is_zero() {
@@ -243,6 +249,8 @@ pub fn parse_config(args: &[String]) -> Result<ParseOutcome, String> {
     if command.is_empty() && target.is_none() {
         return Err("provide a command or --target".to_string());
     }
+    ignore.sort_unstable();
+    ignore.dedup();
     Ok(ParseOutcome::Config(Config {
         command,
         port: https_port.unwrap_or(0),
@@ -250,6 +258,7 @@ pub fn parse_config(args: &[String]) -> Result<ParseOutcome, String> {
         target,
         version: false,
         timeout,
+        ignore,
     }))
 }
 
@@ -258,6 +267,20 @@ fn parse_port(value: &str) -> Result<u16, String> {
         .parse()
         .map_err(|_| "HTTPS port must be between 1 and 65535".to_string())?;
     u16::try_from(parsed).map_err(|_| "HTTPS port must be between 1 and 65535".to_string())
+}
+
+/// Ports from a comma-separated list, as `-ignore 4774,9229` and the
+/// `PORTHMEUS_IGNORE` environment variable both spell it.
+fn parse_ports(value: &str) -> Result<Vec<u16>, String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|port| !port.is_empty())
+        .map(|port| {
+            port.parse::<u16>()
+                .map_err(|_| format!("invalid ignored port {port:?}"))
+        })
+        .collect()
 }
 
 fn parse_flag_value(value: &str, name: &str) -> Result<bool, String> {
@@ -280,5 +303,6 @@ pub fn usage_text() -> String {
     text.push_str(
         "  -target string\n    \texplicit loopback HTTP URL instead of automatic discovery\n",
     );
+    text.push_str("  -ignore string\n    \tcomma-separated ports discovery never selects, such as a plugin's\n    \thelper server; also read from PORTHMEUS_IGNORE\n");
     text
 }

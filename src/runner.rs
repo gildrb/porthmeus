@@ -287,6 +287,7 @@ fn supervise(c: &Config, events: &Events, stdout: &mut dyn Write) -> Result<(), 
         authority: format!("{}:{}", node.dns_name, https_port),
         https_port,
         deadline: Instant::now() + c.timeout,
+        ignore: &c.ignore,
     };
     let terminal = child_state.as_ref().is_some_and(|child| child.terminal);
     let (exit, route) = run.execute(stdout, c.target.clone(), &mut child_state);
@@ -323,6 +324,7 @@ struct Run<'a> {
     authority: String,
     https_port: u16,
     deadline: Instant,
+    ignore: &'a [u16],
 }
 
 impl Run<'_> {
@@ -388,7 +390,7 @@ impl Run<'_> {
             if let Some(code) = child_exit_code(child_state) {
                 return Err(Exit::ChildExited(code));
             }
-            let unready = match discovery::discover_target(root_pid) {
+            let unready = match discovery::discover_target(root_pid, self.ignore) {
                 Ok(discovery::Discovery::Found(target)) => return Ok(target),
                 Ok(discovery::Discovery::Pending(probes)) => probes,
                 Err(error) => return Err(failed(error)),
@@ -402,7 +404,7 @@ impl Run<'_> {
                         "no loopback HTTP listener found before timeout; bind to localhost or select --target",
                     )),
                     _ => Err(failed(format!(
-                        "multiple child HTTP listeners found but none answered GET / with 2xx or 3xx before timeout: {}; select one with --target",
+                        "multiple child HTTP listeners found but none answered GET / with 2xx or 3xx before timeout: {}; select one with --target, or leave a helper server out with --ignore",
                         discovery::describe(&unready)
                     ))),
                 };
