@@ -50,7 +50,7 @@ Each row shows its Porthmeus URL, working directory, and command. `x` stops the 
 ## Limitations
 
 - Not a daemon: use a persistent terminal to survive an SSH disconnect; a hard kill can leave child processes alive.
-- Tailscale 1.106 and later: the operator cannot write the Serve config while it holds a path or Unix-socket route, including another service's. Serve those over loopback TCP, or run Porthmeus as root.
+- Tailscale 1.106 and later reserves the whole Serve config for root while it holds a path or Unix-socket route, another service's included. Porthmeus then publishes its route without those routes and names them on stderr; the service that owns them restores them.
 
 ## References
 

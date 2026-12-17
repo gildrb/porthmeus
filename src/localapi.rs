@@ -40,6 +40,17 @@ struct Response {
 /// closes, including when Porthmeus is killed outright.
 pub struct Session {
     stream: UnixStream,
+    /// Routes Porthmeus left out of the Serve config because tailscaled
+    /// reserved them for root.
+    dropped_routes: Option<Vec<String>>,
+}
+
+impl Session {
+    /// The routes Porthmeus had to leave out of the Serve config. The
+    /// services that own them restore them.
+    pub fn dropped_routes(&self) -> Option<&[String]> {
+        self.dropped_routes.as_deref()
+    }
 }
 
 #[derive(Deserialize)]
@@ -87,6 +98,7 @@ impl LocalApi {
         bridge_url: &str,
     ) -> Result<Session, String> {
         let (stream, session_id) = self.watch()?;
+        let mut dropped_routes = None;
         for attempt in 1..=SET_ATTEMPTS {
             let (config, etag) = self.serve_config()?;
             if crate::tailscale::parse_serve_config(&config)?.uses_port(https_port) {
@@ -96,18 +108,47 @@ impl LocalApi {
             }
             let body =
                 with_foreground_route(&config, &session_id, https_port, authority, bridge_url)?;
-            let response = self.exchange(
+            let mut response = self.exchange(
                 "POST",
                 "/localapi/v0/serve-config",
                 Some(&etag),
                 Some(body.as_bytes()),
             )?;
+            if is_root_only_refusal(&response) {
+                // tailscaled refuses the whole config for a non-root caller
+                // while it holds a route only root may set. Write it without
+                // those routes; the service that owns them restores them.
+                let mut document: serde_json::Value = serde_json::from_str(&config)
+                    .map_err(|error| format!("parse Serve config: {error}"))?;
+                let removed = drop_root_only_routes(&mut document);
+                if !removed.is_empty() {
+                    let stripped = serde_json::to_string(&document)
+                        .map_err(|error| format!("encode Serve config: {error}"))?;
+                    let body = with_foreground_route(
+                        &stripped,
+                        &session_id,
+                        https_port,
+                        authority,
+                        bridge_url,
+                    )?;
+                    response = self.exchange(
+                        "POST",
+                        "/localapi/v0/serve-config",
+                        Some(&etag),
+                        Some(body.as_bytes()),
+                    )?;
+                    dropped_routes = Some(removed);
+                }
+            }
             match response.status {
                 200 => {
                     stream
                         .set_nonblocking(true)
                         .map_err(|error| format!("configure Serve session: {error}"))?;
-                    return Ok(Session { stream });
+                    return Ok(Session {
+                        stream,
+                        dropped_routes,
+                    });
                 }
                 // Another client changed the config between read and write.
                 412 if attempt < SET_ATTEMPTS => {
@@ -116,6 +157,7 @@ impl LocalApi {
                 _ => return Err(serve_failure(&response)),
             }
         }
+
         Err("set Serve config: the config kept changing; try again".to_string())
     }
 
@@ -301,11 +343,105 @@ const ROOT_ONLY_REFUSAL: &str = "must be root to serve a path or Unix socket";
 /// A refused Serve config write. tailscaled decides; this only says what the
 /// caller can do about a root-only route already in the config.
 fn serve_failure(response: &Response) -> String {
-    let text = String::from_utf8_lossy(&response.body);
-    if response.status != 401 || !text.contains(ROOT_ONLY_REFUSAL) {
+    if !is_root_only_refusal(response) {
         return describe_failure(response, "set Serve config");
     }
     "set Serve config: tailscaled needs root while the Serve config holds a route only root may set, such as another service's Unix-socket proxy (see `tailscale serve status`); serve those over loopback TCP, or run porthmeus as root".to_string()
+}
+
+/// tailscaled's refusal of a write it reserves for root.
+fn is_root_only_refusal(response: &Response) -> bool {
+    response.status == 401 && String::from_utf8_lossy(&response.body).contains(ROOT_ONLY_REFUSAL)
+}
+
+/// A target only root may set: a Unix socket.
+fn forwards_to_unix_socket(target: &str) -> bool {
+    target.starts_with("unix:")
+}
+
+/// A handler only root may set: it serves a filesystem path, or it forwards
+/// to a Unix socket.
+fn handler_is_root_only(handler: &serde_json::Value) -> bool {
+    handler
+        .get("Path")
+        .and_then(|path| path.as_str())
+        .is_some_and(|path| !path.is_empty())
+        || handler
+            .get("Proxy")
+            .and_then(|proxy| proxy.as_str())
+            .is_some_and(forwards_to_unix_socket)
+}
+
+/// What a handler serves: the path it exposes, or the target it forwards to.
+fn handler_target(handler: &serde_json::Value) -> &str {
+    handler
+        .get("Path")
+        .and_then(|path| path.as_str())
+        .filter(|path| !path.is_empty())
+        .or_else(|| handler.get("Proxy").and_then(|proxy| proxy.as_str()))
+        .unwrap_or_default()
+}
+
+/// Removes every route only root may set from a Serve config and names them.
+/// tailscaled applies the rule to the whole config, so one such route, even
+/// another service's, refuses every write from a non-root caller.
+fn drop_root_only_routes(document: &mut serde_json::Value) -> Vec<String> {
+    let mut removed = Vec::new();
+    if let Some(web) = document
+        .get_mut("Web")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let mut emptied = Vec::new();
+        for (authority, route) in web.iter_mut() {
+            let Some(handlers) = route
+                .get_mut("Handlers")
+                .and_then(serde_json::Value::as_object_mut)
+            else {
+                continue;
+            };
+            let mut root_only = Vec::new();
+            for (path, handler) in handlers.iter_mut() {
+                if handler_is_root_only(handler) {
+                    root_only.push(path.clone());
+                }
+            }
+            for path in root_only {
+                let handler = handlers.remove(&path).unwrap_or(serde_json::Value::Null);
+                removed.push(format!("{authority}{path} → {}", handler_target(&handler)));
+            }
+            if handlers.is_empty() {
+                emptied.push(authority.clone());
+            }
+        }
+        for authority in emptied {
+            web.remove(&authority);
+        }
+    }
+    if let Some(tcp) = document
+        .get_mut("TCP")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let mut unix = Vec::new();
+        for (port, entry) in tcp.iter() {
+            if entry
+                .get("TCPForward")
+                .and_then(|target| target.as_str())
+                .is_some_and(forwards_to_unix_socket)
+            {
+                unix.push(port.clone());
+            }
+        }
+        for port in unix {
+            if let Some(entry) = tcp.remove(&port) {
+                let target = entry
+                    .get("TCPForward")
+                    .and_then(|target| target.as_str())
+                    .unwrap_or_default();
+                removed.push(format!("TCP {port} → {target}"));
+            }
+        }
+    }
+    removed
 }
 
 fn head_end(raw: &[u8]) -> Option<usize> {
@@ -411,4 +547,70 @@ fn first_notify(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
         .iter()
         .position(|byte| *byte == b'\n')
         .map(|newline| payload[..newline].to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drops_only_the_routes_root_may_set() {
+        let config = r#"{
+            "TCP": {
+                "3443": { "HTTPS": true },
+                "7297": { "TCPForward": "unix:/run/rex/serve.sock" }
+            },
+            "Web": {
+                "host:3443": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:3443" } } },
+                "host:7297": { "Handlers": { "/": { "Proxy": "unix:/run/rex/serve.sock" } } },
+                "host:9000": { "Handlers": { "/": { "Path": "/srv/files" } } }
+            }
+        }"#;
+        let mut document: serde_json::Value = serde_json::from_str(config).expect("valid config");
+        let dropped = drop_root_only_routes(&mut document);
+        assert_eq!(dropped.len(), 3);
+        assert!(dropped
+            .iter()
+            .any(|route| route.contains("unix:/run/rex/serve.sock")));
+        assert!(dropped.iter().any(|route| route.contains("/srv/files")));
+        // The loopback proxy and the plain HTTPS entry stay.
+        assert!(document["Web"]["host:3443"]["Handlers"]["/"]["Proxy"] == "http://127.0.0.1:3443");
+        assert!(document["TCP"]["3443"]["HTTPS"] == true);
+        // The routes only root may set are gone.
+        assert!(document["Web"].get("host:7297").is_none());
+        assert!(document["Web"].get("host:9000").is_none());
+        assert!(document["TCP"].get("7297").is_none());
+    }
+
+    #[test]
+    fn keeps_a_config_without_root_only_routes() {
+        let config = r#"{
+            "Web": { "host:3443": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:3443" } } } }
+        }"#;
+        let mut document: serde_json::Value = serde_json::from_str(config).expect("valid config");
+        assert!(drop_root_only_routes(&mut document).is_empty());
+        assert!(document["Web"]["host:3443"]["Handlers"]["/"]["Proxy"] == "http://127.0.0.1:3443");
+    }
+
+    #[test]
+    fn recognizes_the_root_only_refusal() {
+        let refusal = Response {
+            status: 401,
+            etag: None,
+            body: b"must be root to serve a path or Unix socket".to_vec(),
+        };
+        assert!(is_root_only_refusal(&refusal));
+        let other = Response {
+            status: 401,
+            etag: None,
+            body: b"something else".to_vec(),
+        };
+        assert!(!is_root_only_refusal(&other));
+        let forbidden = Response {
+            status: 403,
+            etag: None,
+            body: b"must be root to serve a path or Unix socket".to_vec(),
+        };
+        assert!(!is_root_only_refusal(&forbidden));
+    }
 }
