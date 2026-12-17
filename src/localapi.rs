@@ -20,9 +20,11 @@ const SOCKETS: [&str; 3] = [
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const SET_ATTEMPTS: u64 = 4;
-/// NotifyInitialState (carries the SessionID) | NotifyRateLimit (netmap
-/// updates at most every 3 s) | NotifyPeerChanges (deltas, not full maps).
-const WATCH_MASK: u32 = (1 << 1) | (1 << 8) | (1 << 12);
+/// NotifyInitialState: the first notification carries this watch session's
+/// SessionID, which the Serve route is keyed by. Every later notification is
+/// discarded by `Session::drain`. tailscaled rejects the removed
+/// NotifyRateLimit (1 << 8) and NotifyInitialNetMap (1 << 3) bits with a 400.
+const WATCH_MASK: u32 = 1 << 1;
 
 pub struct LocalApi {
     socket: PathBuf,
