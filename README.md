@@ -22,7 +22,7 @@ porthmeus vp dev  # any dev command; open the printed link (`p` is the short com
 ```
 
 - Every loopback port the dev server holds is published: the app first, then its helpers (a DevTools server, an MCP endpoint). Each prints a `Porthmeus URL:` line and its `Local target:` line; the HTTPS port is the local port number when Tailscale Serve has it free, otherwise the next free port
-- `porthmeus url [port]`: print the HTTPS URLs Tailscale Serve forwards to loopback ports, only that local port's with `port`; exit 1 when none. An agent reuses a published URL instead of starting a second Porthmeus (`~/.agents/skills/porthmeus`)
+- `porthmeus url [port]`: print the HTTPS URLs the running Porthmeus sessions published, only that local port's with `port`; exit 1 when none. An agent reuses a published URL instead of starting a second Porthmeus (`~/.agents/skills/porthmeus`)
 - `--target http://127.0.0.1:8080`: serve an explicit loopback URL instead of discovery
 - `--https 8443`: choose the HTTPS port of the app's route (default: its local port)
 - `--timeout 5m`: discovery deadline (default: 30s)
