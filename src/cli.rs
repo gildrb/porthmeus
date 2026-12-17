@@ -303,7 +303,7 @@ fn parse_flag_value(value: &str, name: &str) -> Result<bool, String> {
 pub fn usage_text() -> String {
     let mut text = String::from("Usage: porthmeus [options] command [args ...]\n");
     text.push_str("       porthmeus url [port]\n");
-    text.push_str("    \tprint the HTTPS URLs Tailscale Serve forwards to loopback ports\n");
+    text.push_str("    \tprint the HTTPS URLs running Porthmeus sessions published\n");
     text.push_str("       porthmeus dashboard\n");
     text.push_str("    \tlist listening servers and stop the ones you no longer need\n");
     text.push_str("Options:\n");
