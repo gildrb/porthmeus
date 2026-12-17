@@ -3,6 +3,7 @@ pub mod dashboard;
 pub mod discovery;
 pub mod localapi;
 pub mod proxy;
+pub mod registry;
 pub mod runner;
 pub mod serve;
 pub mod signal;

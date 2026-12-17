@@ -89,25 +89,23 @@ impl LocalApi {
         Ok((body, etag))
     }
 
-    /// Opens a watch session and adds `https_port` → `bridge_url` as its
-    /// foreground route, retrying when another client changed the config.
-    pub fn open_route(
-        &self,
-        https_port: u16,
-        authority: &str,
-        bridge_url: &str,
-    ) -> Result<Session, String> {
+    /// Opens a watch session and adds every route in `routes` as its
+    /// foreground routes, retrying when another client changed the config.
+    pub fn open_route(&self, routes: &[PublishedRoute]) -> Result<Session, String> {
         let (stream, session_id) = self.watch()?;
         let mut dropped_routes = None;
         for attempt in 1..=SET_ATTEMPTS {
             let (config, etag) = self.serve_config()?;
-            if crate::tailscale::parse_serve_config(&config)?.uses_port(https_port) {
-                return Err(format!(
-                    "HTTPS port {https_port} is already configured in Tailscale Serve; choose another with --https"
-                ));
+            let configured = crate::tailscale::parse_serve_config(&config)?;
+            for route in routes {
+                if configured.uses_port(route.https_port) {
+                    return Err(format!(
+                        "HTTPS port {} is already configured in Tailscale Serve; choose another with --https",
+                        route.https_port
+                    ));
+                }
             }
-            let body =
-                with_foreground_route(&config, &session_id, https_port, authority, bridge_url)?;
+            let body = with_foreground_routes(&config, &session_id, routes)?;
             let mut response = self.exchange(
                 "POST",
                 "/localapi/v0/serve-config",
@@ -124,13 +122,7 @@ impl LocalApi {
                 if !removed.is_empty() {
                     let stripped = serde_json::to_string(&document)
                         .map_err(|error| format!("encode Serve config: {error}"))?;
-                    let body = with_foreground_route(
-                        &stripped,
-                        &session_id,
-                        https_port,
-                        authority,
-                        bridge_url,
-                    )?;
+                    let body = with_foreground_routes(&stripped, &session_id, routes)?;
                     response = self.exchange(
                         "POST",
                         "/localapi/v0/serve-config",
@@ -279,15 +271,22 @@ impl Session {
     }
 }
 
-/// Inserts this session's route into the config without touching any other
+/// One route Porthmeus publishes: an HTTPS port on the node, its authority,
+/// and the loopback bridge serving it.
+#[derive(Clone, Debug)]
+pub struct PublishedRoute {
+    pub https_port: u16,
+    pub authority: String,
+    pub bridge_url: String,
+}
+
+/// Inserts this session's routes into the config without touching any other
 /// field: tailscaled decodes the body into its own struct, so the round trip
 /// through a generic value keeps everything it sent.
-fn with_foreground_route(
+fn with_foreground_routes(
     config: &str,
     session_id: &str,
-    https_port: u16,
-    authority: &str,
-    bridge_url: &str,
+    routes: &[PublishedRoute],
 ) -> Result<String, String> {
     let mut document: serde_json::Value =
         serde_json::from_str(config).map_err(|error| format!("parse Serve config: {error}"))?;
@@ -306,12 +305,21 @@ fn with_foreground_route(
     let Some(foreground) = foreground.as_object_mut() else {
         return Err("parse Serve config: Foreground is not an object".to_string());
     };
+    let mut tcp = serde_json::Map::new();
+    let mut web = serde_json::Map::new();
+    for route in routes {
+        tcp.insert(
+            route.https_port.to_string(),
+            serde_json::json!({ "HTTPS": true }),
+        );
+        web.insert(
+            route.authority.clone(),
+            serde_json::json!({ "Handlers": { "/": { "Proxy": route.bridge_url } } }),
+        );
+    }
     foreground.insert(
         session_id.to_string(),
-        serde_json::json!({
-            "TCP": { https_port.to_string(): { "HTTPS": true } },
-            "Web": { authority: { "Handlers": { "/": { "Proxy": bridge_url } } } },
-        }),
+        serde_json::json!({ "TCP": tcp, "Web": web }),
     );
     serde_json::to_string(&document).map_err(|error| format!("encode Serve config: {error}"))
 }

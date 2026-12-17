@@ -32,6 +32,9 @@ pub struct Config {
 pub enum ParseOutcome {
     Config(Config),
     Dashboard,
+    /// The HTTPS URLs Tailscale Serve forwards to loopback ports, optionally
+    /// only the one for a local port.
+    Urls(Option<u16>),
     Version(String),
     Help,
 }
@@ -204,6 +207,12 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 pub fn parse_config(args: &[String]) -> Result<ParseOutcome, String> {
+    if args.first().map(String::as_str) == Some("url") {
+        return match args.get(1) {
+            None => Ok(ParseOutcome::Urls(None)),
+            Some(port) => Ok(ParseOutcome::Urls(Some(parse_port(port)?))),
+        };
+    }
     // `porthmeus -- dashboard` still runs a program named dashboard.
     if args.first().map(String::as_str) == Some("dashboard") {
         if args.len() > 1 {
@@ -293,10 +302,12 @@ fn parse_flag_value(value: &str, name: &str) -> Result<bool, String> {
 
 pub fn usage_text() -> String {
     let mut text = String::from("Usage: porthmeus [options] command [args ...]\n");
+    text.push_str("       porthmeus url [port]\n");
+    text.push_str("    \tprint the HTTPS URLs Tailscale Serve forwards to loopback ports\n");
     text.push_str("       porthmeus dashboard\n");
     text.push_str("    \tlist listening servers and stop the ones you no longer need\n");
     text.push_str("Options:\n");
-    text.push_str("  -https int\n    \tHTTPS port (default: an unused port)\n");
+    text.push_str("  -https int\n    \tHTTPS port of the app's route (default: its local port)\n");
     text.push_str("  -tailscale-cli string\n    \tpath to Tailscale CLI\n");
     text.push_str("  -version\n    \tprint version\n");
     text.push_str("  -timeout duration\n    \tlocal server discovery deadline (default 30s)\n");

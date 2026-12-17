@@ -1,10 +1,12 @@
 use crate::cli::{parse_config, Config, ParseOutcome, TargetUrl};
 use crate::discovery;
+use crate::localapi::PublishedRoute;
 use crate::localapi::Session;
 use crate::proxy::Bridge;
 use crate::serve::{serve_command, RESERVED_FUNNEL_PORTS};
 use crate::signal::Events;
-use crate::tailscale::{self, Tailscale};
+use crate::tailscale::{self, ServeConfig, Tailscale};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::os::fd::RawFd;
@@ -190,6 +192,7 @@ pub fn run(args: Vec<String>) -> i32 {
             0
         }
         Ok(ParseOutcome::Config(config)) => run_config(config),
+        Ok(ParseOutcome::Urls(port)) => urls(port),
         Ok(ParseOutcome::Dashboard) => crate::dashboard::run(),
         Err(error) => {
             let _ = writeln!(stderr, "porthmeus: {error}");
@@ -252,22 +255,19 @@ fn supervise(c: &Config, events: &Events, stdout: &mut dyn Write) -> Result<(), 
     let tailscale = Tailscale::connect(c.tailscale_cli.as_deref()).map_err(Failure::error)?;
     let node = tailscale.node().map_err(Failure::error)?;
     let initial = tailscale.serve_config().map_err(Failure::error)?;
-    let https_port = if c.port == 0 {
-        reserve_port().map_err(Failure::error)?
-    } else {
-        c.port
-    };
-    if RESERVED_FUNNEL_PORTS.contains(&https_port) {
-        return Err(Failure::error(
-            "choose a dedicated HTTPS port, excluding Funnel ports 443, 8443, and 10000",
-        ));
+    if c.port != 0 {
+        if RESERVED_FUNNEL_PORTS.contains(&c.port) {
+            return Err(Failure::error(
+                "choose a dedicated HTTPS port, excluding Funnel ports 443, 8443, and 10000",
+            ));
+        }
+        if initial.uses_port(c.port) {
+            return Err(Failure::error(format!(
+                "HTTPS port {} is already configured in Tailscale Serve; choose another with --https",
+                c.port
+            )));
+        }
     }
-    if initial.uses_port(https_port) {
-        return Err(Failure::error(format!(
-			"HTTPS port {https_port} is already configured in Tailscale Serve; choose another with --https"
-		)));
-    }
-    drop(initial);
     if c.target.is_none() && !c.command.is_empty() {
         if let Some(tool) = discovery::required_tools_missing() {
             return Err(Failure::error(format!(
@@ -284,10 +284,12 @@ fn supervise(c: &Config, events: &Events, stdout: &mut dyn Write) -> Result<(), 
     let run = Run {
         events,
         tailscale: &tailscale,
-        authority: format!("{}:{}", node.dns_name, https_port),
-        https_port,
+        dns_name: &node.dns_name,
+        requested_port: c.port,
+        config: &initial,
         deadline: Instant::now() + c.timeout,
         ignore: &c.ignore,
+        command: c.command.join(" "),
     };
     let terminal = child_state.as_ref().is_some_and(|child| child.terminal);
     let (exit, route) = run.execute(stdout, c.target.clone(), &mut child_state);
@@ -313,6 +315,7 @@ fn supervise(c: &Config, events: &Events, stdout: &mut dyn Write) -> Result<(), 
     }
     if let Some((route, ready)) = route {
         route.stop(&mut std::io::stderr(), ready);
+        crate::registry::remove();
     }
     Err(failure)
 }
@@ -321,14 +324,22 @@ fn supervise(c: &Config, events: &Events, stdout: &mut dyn Write) -> Result<(), 
 struct Run<'a> {
     events: &'a Events,
     tailscale: &'a Tailscale,
-    authority: String,
-    https_port: u16,
+    /// The node's MagicDNS name: the host of every published authority.
+    dns_name: &'a str,
+    /// The HTTPS port `--https` asked for, or 0 to publish each port under its
+    /// own local number when Tailscale Serve has it free.
+    requested_port: u16,
+    /// The Serve config before this run, for choosing free HTTPS ports.
+    config: &'a ServeConfig,
     deadline: Instant,
     ignore: &'a [u16],
+    /// The dev command, recorded with the routes so a reader can tell two
+    /// sessions apart.
+    command: String,
 }
 
 impl Run<'_> {
-    /// Resolves the target, publishes the route, and supervises until
+    /// Resolves the target, publishes its routes, and supervises until
     /// something ends the run. Returns the route (and whether it became
     /// ready) so the caller removes it after stopping the dev command.
     fn execute(
@@ -344,30 +355,28 @@ impl Run<'_> {
                 Err(exit) => return (exit, None),
             },
         };
-        let (bridge, bridge_port) = match Bridge::bind(&target, self.authority.clone()) {
-            Ok(bound) => bound,
-            Err(error) => return (failed(error), None),
+        let published = match self.plan_routes(&target, child_state) {
+            Ok(published) => published,
+            Err(exit) => return (exit, None),
         };
-        if let Err(error) = bridge.start() {
-            return (failed(error), None);
-        }
-        let bridge_url = format!("http://127.0.0.1:{bridge_port}");
+        let routes: Vec<PublishedRoute> =
+            published.iter().map(|(route, _)| route.clone()).collect();
         let route = match self.tailscale {
-            Tailscale::Local(api) => api
-                .open_route(self.https_port, &self.authority, &bridge_url)
-                .map(Route::Local),
-            Tailscale::Cli(cli) => {
-                ServeProcess::start(cli, self.https_port, &bridge_url).map(|process| {
-                    Route::Cli(CliRoute {
-                        cli: cli.clone(),
-                        https_port: self.https_port,
-                        bridge_url,
-                        process: Some(process),
-                        attempts: 1,
-                        retry_at: None,
-                    })
-                })
-            }
+            Tailscale::Local(api) => api.open_route(&routes).map(Route::Local),
+            Tailscale::Cli(cli) => match routes.first() {
+                Some(primary) => ServeProcess::start(cli, primary.https_port, &primary.bridge_url)
+                    .map(|process| {
+                        Route::Cli(CliRoute {
+                            cli: cli.clone(),
+                            https_port: primary.https_port,
+                            bridge_url: primary.bridge_url.clone(),
+                            process: Some(process),
+                            attempts: 1,
+                            retry_at: None,
+                        })
+                    }),
+                None => return (failed("no route to publish"), None),
+            },
         };
         let mut route = match route {
             Ok(route) => route,
@@ -382,8 +391,62 @@ impl Run<'_> {
             }
         }
         let mut ready = false;
+        if matches!(route, Route::Local(_)) {
+            let recorded: Vec<crate::registry::Route> = published
+                .iter()
+                .map(|(published, target)| crate::registry::Route {
+                    local_port: target.port,
+                    url: format!("https://{}/", published.authority),
+                })
+                .collect();
+            if let Err(error) = crate::registry::write(&self.command, &recorded) {
+                let _ = writeln!(std::io::stderr(), "porthmeus: {error}");
+            }
+            for (published, target) in &published {
+                if let Err(failure) = announce(stdout, &published.authority, target) {
+                    return (Exit::Failed(failure), Some((route, ready)));
+                }
+            }
+            ready = true;
+        }
         let exit = self.supervise(stdout, &mut route, &target, child_state, &mut ready);
         (exit, Some((route, ready)))
+    }
+
+    /// One bridge and one HTTPS port per exposed loopback port: the app's
+    /// first, then every other listener the dev server holds, each under its
+    /// own port number when Tailscale Serve has it free.
+    fn plan_routes(
+        &self,
+        target: &TargetUrl,
+        child_state: &Option<ChildProcess>,
+    ) -> Result<Vec<(PublishedRoute, TargetUrl)>, Exit> {
+        let mut targets = vec![target.clone()];
+        if let Some(child) = child_state {
+            targets.extend(discovery::other_targets(child.pid, target.port));
+        }
+        let mut taken = BTreeSet::new();
+        let mut published = Vec::new();
+        for (index, target) in targets.into_iter().enumerate() {
+            let https_port = if index == 0 && self.requested_port != 0 {
+                self.requested_port
+            } else {
+                published_port(target.port, self.config, &taken).map_err(failed)?
+            };
+            taken.insert(https_port);
+            let authority = authority(self.dns_name, https_port);
+            let (bridge, bridge_port) = Bridge::bind(&target, authority.clone()).map_err(failed)?;
+            bridge.start().map_err(failed)?;
+            published.push((
+                PublishedRoute {
+                    https_port,
+                    authority,
+                    bridge_url: format!("http://127.0.0.1:{bridge_port}"),
+                },
+                target,
+            ));
+        }
+        Ok(published)
     }
 
     /// Polls the child's processes for its loopback listener.
@@ -431,12 +494,6 @@ impl Run<'_> {
         child_state: &mut Option<ChildProcess>,
         ready: &mut bool,
     ) -> Exit {
-        if matches!(route, Route::Local(_)) {
-            if let Err(failure) = announce(stdout, &self.authority, target) {
-                return Exit::Failed(failure);
-            }
-            *ready = true;
-        }
         let mut route_readable = false;
         loop {
             if let Some(signal_number) = self.events.take_signal() {
@@ -511,9 +568,17 @@ impl CliRoute {
                 "Tailscale Serve startup timed out; check HTTPS setup and permissions",
             ));
         }
+        let authority = authority(run.dns_name, self.https_port);
         let status = tailscale::read_serve_config(&self.cli).map_err(failed)?;
-        if status.owns_route(&run.authority, &self.bridge_url) {
-            announce(stdout, &run.authority, target).map_err(Exit::Failed)?;
+        if status.owns_route(&authority, &self.bridge_url) {
+            announce(stdout, &authority, target).map_err(Exit::Failed)?;
+            let recorded = [crate::registry::Route {
+                local_port: target.port,
+                url: format!("https://{authority}/"),
+            }];
+            if let Err(error) = crate::registry::write(&run.command, &recorded) {
+                let _ = writeln!(std::io::stderr(), "porthmeus: {error}");
+            }
             *ready = true;
             return Ok(None);
         }
@@ -523,6 +588,11 @@ impl CliRoute {
 
 fn failed(message: impl Into<String>) -> Exit {
     Exit::Failed(Failure::error(message))
+}
+
+/// The authority a published route answers on.
+fn authority(dns_name: &str, https_port: u16) -> String {
+    format!("{dns_name}:{https_port}")
 }
 
 fn announce(stdout: &mut dyn Write, authority: &str, target: &TargetUrl) -> Result<(), Failure> {
@@ -535,14 +605,40 @@ fn announce(stdout: &mut dyn Write, authority: &str, target: &TargetUrl) -> Resu
     .map_err(|error| Failure::error(error.to_string()))
 }
 
-fn reserve_port() -> Result<u16, String> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| error.to_string())?
-        .port();
-    drop(listener);
-    Ok(port)
+/// The HTTPS port for a local port: the same number when Tailscale Serve and
+/// the Funnel reservations leave it free, otherwise the next free one above.
+fn published_port(
+    local_port: u16,
+    config: &ServeConfig,
+    taken: &BTreeSet<u16>,
+) -> Result<u16, String> {
+    let mut port = local_port;
+    loop {
+        if !RESERVED_FUNNEL_PORTS.contains(&port)
+            && !taken.contains(&port)
+            && !config.uses_port(port)
+        {
+            return Ok(port);
+        }
+        port = port
+            .checked_add(1)
+            .ok_or_else(|| "no free HTTPS port left above the local port".to_string())?;
+    }
+}
+
+/// Prints the HTTPS URLs Porthmeus published, so an agent or a script reuses
+/// the URL of a dev server that is already open instead of starting a second
+/// Porthmeus for it.
+fn urls(port: Option<u16>) -> i32 {
+    let mut found = false;
+    for route in crate::registry::live_routes() {
+        if port.is_some_and(|wanted| wanted != route.local_port) {
+            continue;
+        }
+        println!("{}", route.url);
+        found = true;
+    }
+    i32::from(!found)
 }
 
 fn child_exit_code(child_state: &mut Option<ChildProcess>) -> Option<i32> {
@@ -649,5 +745,40 @@ fn wait_group_exit(process_group_id: u32, deadline: Duration) {
     let end = Instant::now() + deadline;
     while crate::signal::process_group_alive(process_group_id) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(json: &str) -> ServeConfig {
+        tailscale::parse_serve_config(json).expect("valid serve config")
+    }
+
+    #[test]
+    fn publishes_a_local_port_under_its_own_number() {
+        let empty = config("null");
+        assert_eq!(published_port(5173, &empty, &BTreeSet::new()), Ok(5173));
+    }
+
+    #[test]
+    fn steps_past_ports_serve_already_uses() {
+        let used = config(r#"{"TCP": {"4774": {"HTTPS": true}}}"#);
+        assert_eq!(published_port(4774, &used, &BTreeSet::new()), Ok(4775));
+    }
+
+    #[test]
+    fn steps_past_ports_this_run_already_took() {
+        let empty = config("null");
+        let mut taken = BTreeSet::new();
+        taken.insert(5173);
+        assert_eq!(published_port(5173, &empty, &taken), Ok(5174));
+    }
+
+    #[test]
+    fn steps_past_the_funnel_reservations() {
+        let empty = config("null");
+        assert_eq!(published_port(8443, &empty, &BTreeSet::new()), Ok(8444));
     }
 }

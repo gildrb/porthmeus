@@ -125,6 +125,34 @@ pub fn target(probe: &Probe) -> Result<TargetUrl, String> {
     Ok(TargetUrl { host, port })
 }
 
+/// Every other loopback listener the child holds, one per port, sorted by
+/// port: a dev server's helpers (a DevTools server, an MCP endpoint) are
+/// published too, each on its own route. The ignore list selects the app and
+/// does not hide what the dev server exposes.
+pub fn other_targets(root_pid: u32, primary_port: u16) -> Vec<TargetUrl> {
+    let owned = owned_processes(root_pid);
+    let pids: Vec<u32> = owned.iter().map(|process| process.pid).collect();
+    let Ok(listeners) = loopback_listeners(&pids) else {
+        return Vec::new();
+    };
+    let mut ports = std::collections::BTreeSet::new();
+    let mut targets = Vec::new();
+    for listener in listeners {
+        let Ok((host, port)) = split_host_port(&listener.address) else {
+            continue;
+        };
+        let Ok(port) = u16::try_from(port) else {
+            continue;
+        };
+        if port == primary_port || !ports.insert(port) {
+            continue;
+        }
+        targets.push(TargetUrl { host, port });
+    }
+    targets.sort_by_key(|target| target.port);
+    targets
+}
+
 /// Addresses of the listeners whose processes have the fewest owned
 /// ancestors. Depth counts owned ancestors, so it is defined for process
 /// group members that are not descendants of the root.
