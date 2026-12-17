@@ -113,7 +113,7 @@ impl LocalApi {
                 412 if attempt < SET_ATTEMPTS => {
                     std::thread::sleep(Duration::from_millis(100 * attempt));
                 }
-                _ => return Err(describe_failure(&response, "set Serve config")),
+                _ => return Err(serve_failure(&response)),
             }
         }
         Err("set Serve config: the config kept changing; try again".to_string())
@@ -291,6 +291,21 @@ fn describe_failure(response: &Response, action: &str) -> String {
         );
     }
     format!("{action}: tailscaled answered {} {text}", response.status)
+}
+
+/// tailscaled's answer to a write it reserves for root: the whole config is
+/// checked, so one route only root may set, even another service's, refuses
+/// Porthmeus's own route. Wording unchanged since the rule appeared in 1.106.
+const ROOT_ONLY_REFUSAL: &str = "must be root to serve a path or Unix socket";
+
+/// A refused Serve config write. tailscaled decides; this only says what the
+/// caller can do about a root-only route already in the config.
+fn serve_failure(response: &Response) -> String {
+    let text = String::from_utf8_lossy(&response.body);
+    if response.status != 401 || !text.contains(ROOT_ONLY_REFUSAL) {
+        return describe_failure(response, "set Serve config");
+    }
+    "set Serve config: tailscaled needs root while the Serve config holds a route only root may set, such as another service's Unix-socket proxy (see `tailscale serve status`); serve those over loopback TCP, or run porthmeus as root".to_string()
 }
 
 fn head_end(raw: &[u8]) -> Option<usize> {
