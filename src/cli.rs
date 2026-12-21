@@ -1,8 +1,9 @@
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Loopback HTTP target for the bridge. The address is pre-validated:
 /// http scheme, no credentials, no path/query/fragment, loopback host only.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct TargetUrl {
   pub host: String,
   pub port: u16,
@@ -41,6 +42,108 @@ pub enum ParseOutcome {
   Help,
 }
 
+/// Top-level machine commands stay separate from the foreground runner's grammar.
+#[derive(Debug)]
+pub enum Entry {
+  Foreground,
+  Help,
+  Skill,
+  List {
+    json: bool,
+    port: Option<u16>,
+  },
+  Start {
+    config: Config,
+    args: Vec<String>,
+    json: bool,
+  },
+  Stop {
+    id: String,
+    json: bool,
+  },
+}
+
+#[derive(Debug)]
+pub struct EntryError {
+  pub json: bool,
+  pub message: String,
+}
+
+/// Parse machine options only before the child command; its argv is never rewritten.
+pub fn parse_entry(args: &[String]) -> Result<Entry, EntryError> {
+  let Some(command) = args.first().map(String::as_str) else {
+    return Ok(Entry::Foreground);
+  };
+  if command == "skill" {
+    return if args.len() == 1 {
+      Ok(Entry::Skill)
+    } else {
+      Err(EntryError {
+        json: false,
+        message: "skill takes no arguments".into(),
+      })
+    };
+  }
+  if !matches!(command, "list" | "start" | "stop" | "url") {
+    return Ok(Entry::Foreground);
+  }
+  if command == "start" {
+    let mut start = StartOptions::default();
+    let outcome = parse_runner(&args[1..], Some(&mut start)).map_err(|message| EntryError {
+      json: start.json,
+      message,
+    })?;
+    return match outcome {
+      ParseOutcome::Config(config) => Ok(Entry::Start {
+        config,
+        args: start.args,
+        json: start.json,
+      }),
+      ParseOutcome::Help => Ok(Entry::Help),
+      ParseOutcome::Version(_) | ParseOutcome::Dashboard | ParseOutcome::Urls(_) => {
+        Err(EntryError {
+          json: start.json,
+          message: "start requires a command or --target".into(),
+        })
+      }
+    };
+  }
+  let json = args[1..].iter().any(|argument| argument == "--json");
+  let parsed = (|| -> Result<Entry, String> {
+    let mut positional = Vec::new();
+    for argument in &args[1..] {
+      match argument.as_str() {
+        "--json" => {}
+        "--help" | "-h" => return Ok(Entry::Help),
+        argument if argument.starts_with('-') => return Err(format!("unknown option: {argument}")),
+        _ => positional.push(argument),
+      }
+    }
+    match command {
+      "list" if positional.is_empty() => Ok(Entry::List { json, port: None }),
+      "url" if positional.len() <= 1 => {
+        let port = positional
+          .first()
+          .map(|port| parse_port(port))
+          .transpose()?;
+        if json {
+          Ok(Entry::List { json, port })
+        } else {
+          Ok(Entry::Foreground)
+        }
+      }
+      "stop" if positional.len() == 1 => Ok(Entry::Stop {
+        id: positional[0].clone(),
+        json,
+      }),
+      _ => Err(format!(
+        "invalid arguments for {command}; run porthmeus --help"
+      )),
+    }
+  })();
+  parsed.map_err(|message| EntryError { json, message })
+}
+
 enum Step {
   End,
   Terminator,
@@ -48,7 +151,7 @@ enum Step {
 }
 
 /// Flags that default to true and may appear without a value.
-const BOOLEAN_FLAGS: [&str; 3] = ["version", "help", "h"];
+const BOOLEAN_FLAGS: [&str; 4] = ["version", "help", "h", "json"];
 
 struct FlagParser<'a> {
   args: &'a [String],
@@ -222,19 +325,46 @@ pub fn parse_config(args: &[String]) -> Result<ParseOutcome, String> {
     }
     return Ok(ParseOutcome::Dashboard);
   }
+  parse_runner(args, None)
+}
+
+#[derive(Default)]
+struct StartOptions {
+  json: bool,
+  args: Vec<String>,
+}
+
+fn parse_runner(
+  args: &[String],
+  mut start: Option<&mut StartOptions>,
+) -> Result<ParseOutcome, String> {
   let mut https_port: Option<u16> = None;
   let mut tailscale_cli: Option<String> = None;
   let mut target: Option<TargetUrl> = None;
   let mut version = false;
   let mut timeout = Duration::from_secs(30);
   let mut idle_timeout = Duration::from_secs(30 * 60);
-  let mut ignore: Vec<u16> = parse_ports(&std::env::var("PORTHMEUS_IGNORE").unwrap_or_default())?;
+  let mut ignore = Vec::new();
   let mut help = false;
   let mut parser = FlagParser::new(args);
   loop {
+    let before = parser.index;
     match parser.next()? {
-      Step::End | Step::Terminator => break,
+      Step::End => break,
+      Step::Terminator => {
+        if let Some(start) = start.as_mut() {
+          start.args.push("--".into());
+        }
+        break;
+      }
       Step::Flag(name, value) => match name.as_str() {
+        "json" => {
+          let Some(start) = start.as_mut() else {
+            return Err("flag provided but not defined: -json".into());
+          };
+          start.json = parse_flag_value(&value, &name)?;
+          continue;
+        }
         "https" => https_port = Some(parse_port(&value)?),
         "tailscale-cli" => tailscale_cli = Some(value),
         "target" => target = Some(parse_target(&value)?),
@@ -261,11 +391,20 @@ pub fn parse_config(args: &[String]) -> Result<ParseOutcome, String> {
         _ => return Err(format!("flag provided but not defined: -{name}")),
       },
     }
+    if let Some(start) = start.as_mut() {
+      start.args.extend_from_slice(&args[before..parser.index]);
+    }
   }
+  ignore.extend(parse_ports(
+    &std::env::var("PORTHMEUS_IGNORE").unwrap_or_default(),
+  )?);
   if help {
     return Ok(ParseOutcome::Help);
   }
   let command = parser.remaining();
+  if let Some(start) = start {
+    start.args.extend_from_slice(&command);
+  }
   if version {
     return Ok(ParseOutcome::Version(env!("CARGO_PKG_VERSION").to_string()));
   }
@@ -318,7 +457,18 @@ fn parse_flag_value(value: &str, name: &str) -> Result<bool, String> {
 
 pub fn usage_text() -> String {
   let mut text = String::from("Usage: porthmeus [options] command [args ...]\n");
-  text.push_str("       porthmeus url [port]\n");
+  text.push_str("       porthmeus url [port] [--json]\n");
+  text.push_str("       porthmeus list [--json]\n");
+  text.push_str("       porthmeus start [--json] [options] command [args ...]\n");
+  text.push_str("       porthmeus stop <session-id> [--json]\n");
+  text.push_str(
+    "       porthmeus skill\n    \tprint version-matched instructions for coding agents\n",
+  );
+  text
+    .push_str("    \tstart waits for readiness, detaches safely, and reuses matching cwd + argv\n");
+  text
+    .push_str("    \tlist/url JSON: schema_version 1, owned reachable sessions and their routes\n");
+  text.push_str("    \tJSON errors: usage=2, missing session=3, timeout=4, other failure=1\n");
   text.push_str("    \tprint the HTTPS URLs running Porthmeus sessions published\n");
   text.push_str("       porthmeus dashboard\n");
   text.push_str("    \tlist listening servers and stop the ones you no longer need\n");
@@ -326,7 +476,10 @@ pub fn usage_text() -> String {
   text.push_str("  -https int\n    \tHTTPS port of the app's route (default: its local port)\n");
   text.push_str("  -tailscale-cli string\n    \tpath to Tailscale CLI\n");
   text.push_str("  -version\n    \tprint version\n");
-  text.push_str("  -timeout duration\n    \tlocal server discovery deadline (default 30s)\n");
+  text.push_str(
+    "  -timeout duration\n    \tdiscovery budget, then a fresh publication budget \
+     (default 30s each)\n",
+  );
   text.push_str(
     "  -idle-timeout duration\n    \tstop after no authorized HTTP requests \
      (default 30m; 0 disables)\n",
@@ -337,6 +490,10 @@ pub fn usage_text() -> String {
   text.push_str(
     "  -ignore string\n    \tcomma-separated ports discovery never selects, \
      such as a plugin's\n    \thelper server; also read from PORTHMEUS_IGNORE\n",
+  );
+  text.push_str(
+    "Examples:\n  p start --json vp dev\n  p list --json\n  p url 5173 --json\n  \
+     p stop <session-id> --json\n",
   );
   text
 }

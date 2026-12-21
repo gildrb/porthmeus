@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod control;
 pub mod dashboard;
 pub mod discovery;
 mod guardian;
@@ -9,4 +10,5 @@ pub mod runner;
 pub mod serve;
 mod session;
 pub mod signal;
+mod socket;
 pub mod tailscale;

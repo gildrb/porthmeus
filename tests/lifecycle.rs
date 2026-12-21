@@ -3,42 +3,108 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+static POSIX_SHELL: OnceLock<PathBuf> = OnceLock::new();
 const LIMIT: Duration = Duration::from_secs(8);
 const FAKE: &str = concat!(
-  r#"#!/bin/sh
-set -eu
+  r#"set -eu
 if [ "$1" = status ]; then
   printf '%s\n' '{"BackendState":"Running","Self":{"#,
   r#""DNSName":"fixture.ts.net.","CapMap":{"https":null}}}'
   exit
 fi
 if [ "$1" = serve ] && [ "${2:-}" = status ]; then
-  if [ -f "$FAKE_STATE/route.json" ]; then cat "$FAKE_STATE/route.json"; else printf 'null\n'; fi
+  if [ -f "$FAKE_STATE/route.ready" ]; then
+    route=
+    IFS= read -r route < "$FAKE_STATE/route.json" || :
+    if [ -f "$FAKE_STATE/route.ready" ]; then
+      printf '%s\n' "$route"
+      exit
+    fi
+  fi
+  printf 'null\n'
   exit
 fi
 if [ "$1" = serve ]; then
   port=${3#--https=}
+  waiter=
+  stop() {
+    trap '' INT TERM HUP
+    if [ -n "$waiter" ]; then
+      kill -TERM "$waiter" 2>/dev/null || :
+      wait "$waiter" 2>/dev/null || :
+    fi
+    if [ -n "${FAKE_CLEANUP_DELAY:-}" ]; then sleep "$FAKE_CLEANUP_DELAY"; fi
+    rm -f "$FAKE_STATE/route.ready" "$FAKE_STATE/route.json"
+    printf stopped > "$FAKE_STATE/cleaned"
+    exit 0
+  }
+  trap stop INT TERM HUP
   printf '%s\n' "$$" > "$FAKE_STATE/serve.pid"
-  trap 'rm -f "$FAKE_STATE/route.json"; printf stopped > "$FAKE_STATE/cleaned"; exit 0' INT TERM HUP
-  if [ "${FAKE_HOLD_SERVE:-0}" != 1 ]; then
-    sleep "${FAKE_START_DELAY:-0}"
-    printf '{"Foreground":{"fixture":{"Web":{"fixture.ts.net:%s":{"Handlers":{"/":{"#,
-  r#""Proxy":"%s"}}}}}}}' "$port" "$4" > "$FAKE_STATE/route.tmp"
-    mv "$FAKE_STATE/route.tmp" "$FAKE_STATE/route.json"
+  if [ "${FAKE_SERVE_NOISE:-0}" = 1 ]; then
+    printf dropped-diagnostic-prefix >&2
+    head -c 200000 /dev/zero | tr '\000' x >&2
+    printf '\nfinal-serve-diagnostic\n' >&2
   fi
-  while :; do sleep 0.05; done
+  if [ "${FAKE_SERVE_CONFLICT_ONCE:-0}" = 1 ]; then
+    printf 'attempt\n' >> "$FAKE_STATE/serve-attempts"
+    if [ "$(wc -l < "$FAKE_STATE/serve-attempts" | tr -d ' ')" = 1 ]; then
+      printf 'etag mismatch\n' >&2
+      exit 1
+    fi
+  fi
+  if [ "${FAKE_SERVE_FAIL:-0}" = 1 ]; then
+    printf 'terminal-serve-error\n' >&2
+    printf stopped > "$FAKE_STATE/cleaned"
+    exit 1
+  fi
+  printf '{"Foreground":{"fixture":{"Web":{"fixture.ts.net:%s":{"Handlers":{"/":{"#,
+  r#""Proxy":"%s"}}}}}}}' "$port" "$4" > "$FAKE_STATE/route.json"
+  if [ "${FAKE_HOLD_SERVE:-0}" != 1 ]; then
+    if [ -n "${FAKE_START_DELAY:-}" ]; then sleep "$FAKE_START_DELAY"; fi
+    : > "$FAKE_STATE/route.ready"
+  fi
+  while :; do
+    sleep 3600 &
+    waiter=$!
+    wait "$waiter"
+  done
 fi
 exit 1
 "#
 );
+
+fn fixture_shell() -> &'static Path {
+  POSIX_SHELL.get_or_init(|| {
+    let path = std::env::var_os("PATH").expect("PATH for the POSIX shell fixture");
+    let shell = std::env::split_paths(&path)
+      .map(|directory| directory.join("sh"))
+      .find(|candidate| {
+        fs::metadata(candidate)
+          .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+      })
+      .expect("executable POSIX sh on PATH");
+    let parent = shell.parent().expect("shell parent directory");
+    let parent = if parent.as_os_str().is_empty() {
+      Path::new(".")
+    } else {
+      parent
+    };
+    // Keep argv[0]'s basename `sh`: using its final `bash` target changes shell mode.
+    fs::canonicalize(parent)
+      .expect("canonical shell parent")
+      .join("sh")
+  })
+}
 
 struct Process {
   child: Child,
@@ -48,6 +114,7 @@ struct Process {
 impl Process {
   fn start(mut command: Command) -> Self {
     let mut child = command
+      .stdin(Stdio::null())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped())
       .spawn()
@@ -99,6 +166,26 @@ impl Process {
     }
   }
 
+  fn json(&mut self, expected_code: i32) -> serde_json::Value {
+    assert_eq!(self.wait().code(), Some(expected_code));
+    serde_json::from_str(&self.finished_output()).expect("one complete JSON result")
+  }
+
+  fn finished_output(&self) -> String {
+    let deadline = Instant::now() + LIMIT;
+    let mut output = Vec::new();
+    loop {
+      match self
+        .lines
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+      {
+        Ok(line) => output.push(line),
+        Err(mpsc::RecvTimeoutError::Disconnected) => return output.join("\n"),
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("fixture output did not close"),
+      }
+    }
+  }
+
   fn output(&self) -> String {
     self.lines.try_iter().collect::<Vec<_>>().join("\n")
   }
@@ -119,13 +206,21 @@ struct Fixture {
 
 impl Fixture {
   fn new() -> Self {
-    let directory = std::env::temp_dir().join(format!(
-      "porthmeus-lifecycle-{}-{}",
+    let directory = PathBuf::from("/tmp").join(format!(
+      "p-lc-{}-{}",
       std::process::id(),
       NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&directory).expect("isolated fixture directory");
-    fs::write(directory.join("tailscale"), FAKE).expect("fake CLI");
+    let shell = fixture_shell();
+    let mut script = fs::File::create(directory.join("tailscale")).expect("fake CLI");
+    script.write_all(b"#!").expect("interpreter marker");
+    script
+      .write_all(shell.as_os_str().as_bytes())
+      .expect("POSIX interpreter");
+    script.write_all(b"\n").expect("interpreter line");
+    script.write_all(FAKE.as_bytes()).expect("fake CLI body");
+    drop(script);
     fs::set_permissions(
       directory.join("tailscale"),
       fs::Permissions::from_mode(0o700),
@@ -173,7 +268,25 @@ impl Fixture {
     command
   }
 
+  fn child_gate(&self, command: &mut Command) -> std::os::unix::net::UnixListener {
+    let path = self.directory.join("child-gate.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).expect("child exit gate");
+    listener
+      .set_nonblocking(true)
+      .expect("bounded gate acceptance");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private gate");
+    command
+      .arg(std::env::current_exe().expect("child fixture executable"))
+      .args(["--exact", "gated_child_fixture", "--nocapture"])
+      .env("PORTHMEUS_CHILD_GATE", path);
+    listener
+  }
+
   fn bridge(&self) -> String {
+    assert!(
+      self.directory.join("route.ready").exists(),
+      "route is committed"
+    );
     let document: serde_json::Value = serde_json::from_slice(
       &fs::read(self.directory.join("route.json")).expect("published route"),
     )
@@ -217,7 +330,6 @@ impl Fixture {
   }
 
   fn assert_clean(&self, owned: bool) {
-    wait_until(|| self.directory.join("cleaned").exists());
     // A hard-killed supervisor exits before its guardians finish cleanup.
     // Relaunch only after every inherited lifetime lock is released.
     let locks = self
@@ -229,9 +341,18 @@ impl Fixture {
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
       })
     });
+    let serve = self.directory.join("serve.pid");
+    if serve.exists() {
+      wait_until(|| self.directory.join("cleaned").exists());
+      wait_until(|| !running(read_pid(&serve)));
+    }
+    assert!(
+      !self.directory.join("route.ready").exists(),
+      "owned route publication is removed"
+    );
     assert!(
       !self.directory.join("route.json").exists(),
-      "only the owned route is removed"
+      "owned config data is removed"
     );
     let record = self.directory.join("porthmeus");
     if record.exists() {
@@ -246,8 +367,6 @@ impl Fixture {
         "registry record removed"
       );
     }
-    let serve = read_pid(&self.directory.join("serve.pid"));
-    wait_until(|| !running(serve));
     if owned {
       for name in ["leader.pid", "descendant.pid"] {
         let pid = read_pid(&self.directory.join(name));
@@ -302,6 +421,9 @@ fn server_fixture() {
   let Some(path) = std::env::var_os("PORTHMEUS_SERVER_FIXTURE") else {
     return;
   };
+  if let Ok(message) = std::env::var("PORTHMEUS_SERVER_LOG") {
+    eprintln!("{message}");
+  }
   let listener = TcpListener::bind("127.0.0.1:0").expect("backend listener");
   let path = PathBuf::from(path);
   let temporary = path.with_extension("tmp");
@@ -315,8 +437,10 @@ fn server_fixture() {
   )
   .expect("publish backend port");
   fs::rename(temporary, path).expect("atomic backend publication");
+  let status = std::env::var("PORTHMEUS_SERVER_STATUS").unwrap_or_else(|_| "200 OK".into());
   for incoming in listener.incoming() {
     let mut stream = incoming.expect("backend connection");
+    let status = status.clone();
     std::thread::spawn(move || {
       let mut request = Vec::new();
       let mut byte = [0u8];
@@ -343,7 +467,7 @@ fn server_fixture() {
           std::thread::sleep(Duration::from_millis(20));
         }
       } else {
-        let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let _ = write!(stream, "HTTP/1.0 {status}\r\nContent-Length: 2\r\n\r\nok");
       }
     });
   }
@@ -473,9 +597,11 @@ fn child_exit_preserves_status_and_cleans_routes() {
   for code in [0, 7] {
     let fixture = Fixture::new();
     let mut command = fixture.command("0", false);
-    command.args(["sh", "-c", &format!("sleep 0.4; exit {code}")]);
+    let gate = fixture.child_gate(&mut command);
     let mut process = Process::start(command);
     process.ready();
+    let mut child = accept_child(&gate);
+    child.write_all(&[code as u8]).expect("release child exit");
     assert_eq!(process.wait().code(), Some(code));
     fixture.assert_clean(false);
   }
@@ -632,10 +758,1006 @@ fn startup_deadline_remains_independent_of_idle_expiry() {
     .args(["--timeout", "2s"]);
   let mut process = Process::start(command);
   assert!(!process.wait().success());
-  wait_until(|| {
-    process
-      .output()
-      .contains("Tailscale Serve startup timed out")
-  });
+  wait_until(|| process.output().contains("startup timed out"));
   fixture.assert_clean(false);
+}
+
+impl Fixture {
+  fn api(&self, arguments: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_porthmeus"));
+    command
+      .current_dir(&self.directory)
+      .env("XDG_RUNTIME_DIR", &self.directory)
+      .env("FAKE_STATE", &self.directory)
+      .env_remove("PORTHMEUS_IGNORE")
+      .args(arguments);
+    command
+  }
+
+  fn detached(&self, owned: bool) -> Command {
+    let foreground = self.command("0", owned);
+    let mut command = self.api(&["start", "--json"]);
+    command.args(foreground.get_args());
+    command
+  }
+}
+
+#[test]
+fn localhost_ipv4_only_target_is_ready_and_actually_forwards_http() {
+  let fixture = Fixture::new();
+  let mut command = fixture.api(&["start", "--json"]);
+  command.args([
+    "--tailscale-cli",
+    fixture
+      .directory
+      .join("tailscale")
+      .to_str()
+      .expect("CLI path"),
+    "--target",
+    &format!("http://localhost:{}", fixture.port),
+    "--idle-timeout",
+    "0",
+  ]);
+  let started = json_output(command, 0);
+  let managed = ManagedSession::remember(&fixture, &started["session"]);
+  assert_eq!(started["schema_version"], 1);
+  let url = started["session"]["primary_route"]["url"]
+    .as_str()
+    .expect("ready URL");
+  let authority = url.trim_start_matches("https://").trim_end_matches('/');
+  let response = fixture.request(authority, Some(&format!("https://{authority}")));
+  assert!(response.starts_with("HTTP/1.0 200 OK\r\n"), "{response}");
+  assert!(response.ends_with("\r\n\r\nok"), "{response}");
+  let stopped = json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+  assert_eq!(stopped["schema_version"], 1);
+  fixture.assert_clean(false);
+  assert!(
+    running(fixture.backend.child.id()),
+    "external backend is not owned"
+  );
+}
+
+fn json_output(mut command: Command, expected_code: i32) -> serde_json::Value {
+  let output = command.output().expect("machine command");
+  assert_eq!(
+    output.status.code(),
+    Some(expected_code),
+    "stderr: {}; stdout: {}",
+    String::from_utf8_lossy(&output.stderr),
+    String::from_utf8_lossy(&output.stdout)
+  );
+  serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+    panic!(
+      "stdout must contain exactly one JSON document: {error}; {:?}",
+      output.stdout
+    )
+  })
+}
+
+struct ManagedSession {
+  directory: PathBuf,
+  id: String,
+}
+
+impl ManagedSession {
+  fn remember(fixture: &Fixture, session: &serde_json::Value) -> Self {
+    Self {
+      directory: fixture.directory.clone(),
+      id: session["session_id"].as_str().expect("session id").into(),
+    }
+  }
+}
+
+impl Drop for ManagedSession {
+  fn drop(&mut self) {
+    let _ = Command::new(env!("CARGO_BIN_EXE_porthmeus"))
+      .args(["stop", &self.id, "--json"])
+      .env("XDG_RUNTIME_DIR", &self.directory)
+      .output();
+  }
+}
+
+#[test]
+fn detached_json_reports_exact_identity_routes_and_reuses_ready_session() {
+  let fixture = Fixture::new();
+  let started = json_output(fixture.detached(true), 0);
+  let managed = ManagedSession::remember(&fixture, &started["session"]);
+  assert_eq!(started["schema_version"], 1);
+  assert_eq!(started["reused"], false);
+  let session = &started["session"];
+  assert_eq!(
+    session["cwd"],
+    serde_json::json!(fixture.directory.canonicalize().expect("canonical cwd"))
+  );
+  let expected: Vec<_> = fixture
+    .command("0", true)
+    .get_args()
+    .map(|argument| argument.to_string_lossy().into_owned())
+    .collect();
+  let command_start = expected
+    .iter()
+    .position(|argument| argument == "sh")
+    .expect("child command");
+  assert_eq!(
+    session["command"],
+    serde_json::json!(&expected[command_start..])
+  );
+  assert_eq!(session["primary_route"]["local_port"], fixture.port);
+  assert_eq!(
+    session["primary_route"]["url"],
+    format!("https://fixture.ts.net:{}/", fixture.port)
+  );
+  assert!(session["helper_routes"].is_array());
+  assert!(
+    session.get("identity").is_none(),
+    "internal lock key is not part of the public schema"
+  );
+  let log = PathBuf::from(session["log_path"].as_str().expect("managed log"));
+  assert!(log.exists());
+  let reused = json_output(fixture.detached(true), 0);
+  assert_eq!(reused["reused"], true);
+  assert_eq!(reused["session"]["session_id"], managed.id);
+  let alias = fixture.directory.join("same-project");
+  std::os::unix::fs::symlink(&fixture.directory, &alias).expect("canonical cwd alias");
+  let mut aliased = fixture.detached(true);
+  aliased.current_dir(alias);
+  assert_eq!(json_output(aliased, 0)["session"]["session_id"], managed.id);
+  assert_eq!(
+    fs::read_to_string(fixture.directory.join("launches")).expect("launch count"),
+    "launch\n"
+  );
+  let listed = json_output(fixture.api(&["list", "--json"]), 0);
+  assert_eq!(listed["schema_version"], 1);
+  assert_eq!(listed["sessions"], serde_json::json!([session]));
+  let selected = json_output(
+    fixture.api(&["url", &fixture.port.to_string(), "--json"]),
+    0,
+  );
+  assert_eq!(selected, listed);
+  let missing = json_output(fixture.api(&["url", "0", "--json"]), 0);
+  assert_eq!(missing["sessions"], serde_json::json!([]));
+  let stopped = json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+  assert_eq!(
+    stopped,
+    serde_json::json!({"schema_version": 1, "session_id": managed.id, "stopped": true})
+  );
+  assert!(!log.exists(), "stop confirms managed-log cleanup");
+  fixture.assert_clean(true);
+  assert_eq!(
+    json_output(fixture.api(&["list", "--json"]), 0)["sessions"],
+    serde_json::json!([])
+  );
+}
+
+#[test]
+fn detached_duplicate_waits_for_starting_foreground_owner() {
+  let fixture = Fixture::new();
+  let mut command = fixture.command("0", true);
+  command.env("FAKE_START_DELAY", "0.5");
+  let mut foreground = Process::start(command);
+  wait_until(|| fixture.directory.join("serve.pid").exists());
+  let started = json_output(fixture.detached(true), 0);
+  let managed = ManagedSession::remember(&fixture, &started["session"]);
+  assert_eq!(started["reused"], true);
+  assert!(started["session"]["log_path"].is_null());
+  assert_eq!(
+    foreground.ready(),
+    started["session"]["primary_route"]["url"]
+      .as_str()
+      .expect("URL")
+  );
+  assert_eq!(
+    fs::read_to_string(fixture.directory.join("launches")).expect("launch count"),
+    "launch\n"
+  );
+  json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+  foreground.wait();
+  fixture.assert_clean(true);
+}
+
+#[test]
+fn concurrent_detached_starts_launch_one_command_and_share_identity() {
+  let fixture = Fixture::new();
+  let mut first_command = fixture.detached(true);
+  first_command.env("FAKE_START_DELAY", "0.3");
+  let mut first = first_command
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("first launcher");
+  wait_until(|| fixture.directory.join("serve.pid").exists());
+  let second = json_output(fixture.detached(true), 0);
+  let managed = ManagedSession::remember(&fixture, &second["session"]);
+  let mut first_body = String::new();
+  first
+    .stdout
+    .take()
+    .expect("first stdout")
+    .read_to_string(&mut first_body)
+    .expect("first JSON");
+  assert!(first.wait().expect("first launcher exit").success());
+  let first: serde_json::Value = serde_json::from_str(&first_body).expect("one first result");
+  assert_eq!(first["session"]["session_id"], managed.id);
+  assert_eq!(second["reused"], true);
+  assert_eq!(
+    fs::read_to_string(fixture.directory.join("launches")).expect("launch count"),
+    "launch\n"
+  );
+}
+
+#[test]
+fn identical_commands_in_unrelated_directories_are_not_reused() {
+  let first = Fixture::new();
+  let second = Fixture::new();
+  let mut foreground = Process::start(first.command("0", true));
+  foreground.ready();
+  let mut command = second.detached(true);
+  // Both clients see the same registry, but cwd remains part of identity.
+  command.env("XDG_RUNTIME_DIR", &first.directory);
+  let started = json_output(command, 0);
+  let managed = ManagedSession {
+    directory: first.directory.clone(),
+    id: started["session"]["session_id"]
+      .as_str()
+      .expect("second id")
+      .into(),
+  };
+  assert_eq!(started["reused"], false);
+  assert_eq!(
+    started["session"]["cwd"],
+    serde_json::json!(second.directory.canonicalize().expect("second cwd"))
+  );
+  assert!(first.directory.join("launches").exists());
+  assert!(second.directory.join("launches").exists());
+  json_output(first.api(&["stop", &managed.id, "--json"]), 0);
+  assert!(foreground
+    .child
+    .try_wait()
+    .expect("first owner remains")
+    .is_none());
+  unsafe {
+    libc::kill(foreground.child.id() as libc::pid_t, libc::SIGTERM);
+  }
+  foreground.wait();
+  first.assert_clean(true);
+}
+
+#[test]
+fn detached_session_survives_sighup_and_stop_preserves_external_target() {
+  let fixture = Fixture::new();
+  let mut command = fixture.detached(false);
+  command.args(["sh", "-c", "echo $PPID > supervisor.pid; sleep 60"]);
+  let started = json_output(command, 0);
+  let managed = ManagedSession::remember(&fixture, &started["session"]);
+  wait_until(|| fixture.directory.join("supervisor.pid").exists());
+  let guardian = read_pid(&fixture.directory.join("supervisor.pid"));
+  // The command's parent is its guardian, not the supervisor. Read the
+  // supervisor from its lifetime-lock record instead of assuming PID layout.
+  assert!(running(guardian));
+  let locks = fixture
+    .directory
+    .join(format!("porthmeus-sessions-{}", unsafe { libc::geteuid() }));
+  let record: serde_json::Value = fs::read_dir(locks)
+    .expect("locks")
+    .map(|entry| {
+      serde_json::from_slice(&fs::read(entry.expect("lock entry").path()).expect("lock record"))
+        .expect("record JSON")
+    })
+    .next()
+    .expect("one owner");
+  let supervisor = record["pid"].as_u64().expect("supervisor pid") as libc::pid_t;
+  assert_eq!(
+    unsafe { libc::getsid(supervisor) },
+    supervisor,
+    "detached supervisor owns a new terminal-independent session"
+  );
+  unsafe {
+    libc::kill(supervisor, libc::SIGHUP);
+  }
+  assert_eq!(
+    json_output(fixture.api(&["list", "--json"]), 0)["sessions"][0]["session_id"],
+    managed.id
+  );
+  json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+  fixture.assert_clean(false);
+  assert!(
+    running(fixture.backend.child.id()),
+    "external server is never owned by an attachment"
+  );
+  assert!(TcpStream::connect(("127.0.0.1", fixture.port)).is_ok());
+}
+
+#[test]
+fn startup_failure_is_one_json_error_with_child_log_tail() {
+  let fixture = Fixture::new();
+  let mut command = fixture.api(&["start", "--json", "--timeout", "2s", "--tailscale-cli"]);
+  command.arg(fixture.directory.join("tailscale")).args([
+    "sh",
+    "-c",
+    "printf child-startup-diagnostic >&2; exit 7",
+  ]);
+  let failed = json_output(command, 1);
+  assert_eq!(failed["schema_version"], 1);
+  assert_eq!(failed["error"]["code"], "startup_failed");
+  assert!(failed["error"]["logs"]
+    .as_str()
+    .expect("log tail")
+    .contains("child-startup-diagnostic"));
+  assert_eq!(
+    json_output(fixture.api(&["list", "--json"]), 0)["sessions"],
+    serde_json::json!([])
+  );
+  let directory = fixture
+    .directory
+    .join(format!("porthmeus-control-{}", unsafe { libc::geteuid() }));
+  assert!(!fs::read_dir(directory)
+    .expect("private state")
+    .any(|entry| entry
+      .expect("state entry")
+      .path()
+      .extension()
+      .is_some_and(|extension| extension == "log")));
+}
+
+#[test]
+fn managed_logs_are_bounded_and_removed_after_hard_kill() {
+  let fixture = Fixture::new();
+  let mut command = fixture.detached(false);
+  command.args([
+    "sh",
+    "-c",
+    "head -c 200000 /dev/zero | tr '\\000' x; printf final-log-marker; sleep 60",
+  ]);
+  let started = json_output(command, 0);
+  let _managed = ManagedSession::remember(&fixture, &started["session"]);
+  let log = PathBuf::from(started["session"]["log_path"].as_str().expect("log path"));
+  wait_until(|| {
+    fs::read(&log).is_ok_and(|bytes| {
+      bytes
+        .windows(b"final-log-marker".len())
+        .any(|window| window == b"final-log-marker")
+    })
+  });
+  assert!(fs::metadata(&log).expect("bounded log").len() <= 65536);
+  let locks = fixture
+    .directory
+    .join(format!("porthmeus-sessions-{}", unsafe { libc::geteuid() }));
+  let record: serde_json::Value = fs::read_dir(locks)
+    .expect("locks")
+    .map(|entry| {
+      serde_json::from_slice(&fs::read(entry.expect("lock entry").path()).expect("lock record"))
+        .expect("record JSON")
+    })
+    .next()
+    .expect("one owner");
+  unsafe {
+    libc::kill(
+      record["pid"].as_u64().expect("supervisor pid") as libc::pid_t,
+      libc::SIGKILL,
+    );
+  }
+  wait_until(|| !log.exists());
+  fixture.prune_registry();
+  fixture.assert_clean(false);
+  assert!(running(fixture.backend.child.id()));
+}
+
+#[test]
+fn stop_rejects_missing_stale_and_traversal_ids_without_touching_other_sessions() {
+  let fixture = Fixture::new();
+  let started = json_output(fixture.detached(false), 0);
+  let managed = ManagedSession::remember(&fixture, &started["session"]);
+  let missing = json_output(
+    fixture.api(&["stop", "00000000000000000000000000000000", "--json"]),
+    3,
+  );
+  assert_eq!(missing["error"]["code"], "not_found");
+  let invalid = json_output(fixture.api(&["stop", "../elsewhere", "--json"]), 2);
+  assert_eq!(invalid["error"]["code"], "usage");
+  let directory = fixture
+    .directory
+    .join(format!("porthmeus-control-{}", unsafe { libc::geteuid() }));
+  let stale = "11111111111111111111111111111111";
+  let socket = directory.join(format!("{stale}.sock"));
+  let listener = std::os::unix::net::UnixListener::bind(&socket).expect("stale endpoint");
+  fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("private stale endpoint");
+  drop(listener);
+  assert_eq!(
+    json_output(fixture.api(&["stop", stale, "--json"]), 3)["error"]["code"],
+    "not_found"
+  );
+  assert_eq!(
+    json_output(fixture.api(&["list", "--json"]), 0)["sessions"][0]["session_id"],
+    managed.id
+  );
+  json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+  assert_eq!(
+    json_output(fixture.api(&["stop", &managed.id, "--json"]), 3)["error"]["code"],
+    "not_found"
+  );
+  fixture.assert_clean(false);
+}
+
+#[test]
+fn control_state_refuses_symlink_directories() {
+  let fixture = Fixture::new();
+  let outside = fixture.directory.join("outside");
+  fs::create_dir(&outside).expect("outside directory");
+  let control = fixture
+    .directory
+    .join(format!("porthmeus-control-{}", unsafe { libc::geteuid() }));
+  std::os::unix::fs::symlink(&outside, &control).expect("malicious state symlink");
+  let rejected = json_output(fixture.api(&["list", "--json"]), 1);
+  assert_eq!(rejected["error"]["code"], "state_unavailable");
+  assert_eq!(fs::read_dir(outside).expect("outside state").count(), 0);
+}
+
+#[test]
+fn long_runtime_directory_keeps_control_reachable_with_short_private_paths() {
+  let fixture = Fixture::new();
+  let runtime = fixture.directory.join("long-runtime-directory-".repeat(8));
+  fs::create_dir(&runtime).expect("long runtime directory");
+  let mut command = fixture.detached(false);
+  command.env("XDG_RUNTIME_DIR", &runtime);
+  let started = json_output(command, 0);
+  let managed = ManagedSession {
+    directory: runtime.clone(),
+    id: started["session"]["session_id"]
+      .as_str()
+      .expect("id")
+      .into(),
+  };
+  let log = PathBuf::from(started["session"]["log_path"].as_str().expect("log path"));
+  assert!(
+    log.as_os_str().len() < 104,
+    "portable Unix socket path budget"
+  );
+  let mut list = fixture.api(&["list", "--json"]);
+  list.env("XDG_RUNTIME_DIR", &runtime);
+  assert_eq!(
+    json_output(list, 0)["sessions"][0]["session_id"],
+    managed.id
+  );
+  let mut stop = fixture.api(&["stop", &managed.id, "--json"]);
+  stop.env("XDG_RUNTIME_DIR", &runtime);
+  json_output(stop, 0);
+  assert!(!log.exists());
+  wait_until(|| {
+    !fixture.directory.join("route.ready").exists()
+      && !fixture.directory.join("route.json").exists()
+  });
+  // Short fallback state belongs to this isolated runtime, not a user's live
+  // runtime directory. Only its deliberately persistent lock file remains.
+  fs::remove_dir_all(log.parent().expect("private fallback directory"))
+    .expect("remove isolated short state");
+}
+
+#[test]
+fn machine_start_reports_legacy_reuse_without_fabricating_control_or_starting_child() {
+  let fixture = Fixture::new();
+  let registry = fixture.directory.join("porthmeus");
+  fs::create_dir(&registry).expect("legacy registry");
+  let foreground = fixture.command("0", true);
+  let child: Vec<_> = foreground
+    .get_args()
+    .skip_while(|argument| *argument != "sh")
+    .map(|argument| argument.to_string_lossy().into_owned())
+    .collect();
+  let mut owner_command = Command::new("sleep");
+  owner_command.arg("60").current_dir(&fixture.directory);
+  let owner = Process::start(owner_command);
+  let url = format!("https://fixture.ts.net:{}/", fixture.port);
+  fs::write(
+    registry.join(format!("routes-{}.json", owner.child.id())),
+    serde_json::to_vec(&serde_json::json!({
+        "pid": owner.child.id(),
+        "command": child.join(" "),
+        "routes": [{"local_port": fixture.port, "url": url}],
+    }))
+    .expect("legacy JSON"),
+  )
+  .expect("legacy record");
+  let rejected = json_output(fixture.detached(true), 1);
+  assert_eq!(rejected["error"]["code"], "legacy_session");
+  let message = rejected["error"]["message"]
+    .as_str()
+    .expect("legacy guidance");
+  assert!(message.contains(&url));
+  assert!(message.contains("restart"));
+  assert!(rejected.get("session").is_none());
+  assert!(!fixture.directory.join("launches").exists());
+  assert!(running(owner.child.id()));
+  assert_eq!(
+    json_output(fixture.api(&["list", "--json"]), 0)["sessions"],
+    serde_json::json!([])
+  );
+  let output = fixture.api(&["url"]).output().expect("legacy plain URL");
+  assert!(output.status.success());
+  assert_eq!(
+    String::from_utf8(output.stdout).expect("URL output").trim(),
+    url
+  );
+}
+
+#[test]
+fn unavailable_explicit_target_is_not_reported_ready_and_cleans_only_attachment() {
+  let fixture = Fixture::new();
+  let listener = TcpListener::bind("127.0.0.1:0").expect("unused target port");
+  let port = listener.local_addr().expect("unused address").port();
+  drop(listener);
+  let mut command = fixture.api(&[
+    "start",
+    "--json",
+    "--timeout",
+    "1s",
+    "--idle-timeout",
+    "0",
+    "--tailscale-cli",
+  ]);
+  command
+    .arg(fixture.directory.join("tailscale"))
+    .args(["--target", &format!("http://127.0.0.1:{port}")]);
+  let rejected = json_output(command, 4);
+  assert_eq!(rejected["error"]["code"], "startup_timeout");
+  assert!(rejected.get("session").is_none());
+  fixture.assert_clean(false);
+  assert!(running(fixture.backend.child.id()));
+  assert_eq!(
+    json_output(fixture.api(&["list", "--json"]), 0)["sessions"],
+    serde_json::json!([])
+  );
+}
+
+#[test]
+fn detached_route_readiness_failure_includes_child_logs_and_does_not_detach_orphan() {
+  let fixture = Fixture::new();
+  let mut command = fixture.api(&["start", "--json", "--timeout", "2s", "--tailscale-cli"]);
+  command
+    .arg(fixture.directory.join("tailscale"))
+    .arg(std::env::current_exe().expect("server fixture executable"))
+    .args(["--exact", "server_fixture", "--nocapture"])
+    .env(
+      "PORTHMEUS_SERVER_FIXTURE",
+      fixture.directory.join("owned.port"),
+    )
+    .env("PORTHMEUS_SERVER_LOG", "waiting-for-route")
+    .env("FAKE_HOLD_SERVE", "1");
+  // Discovery cannot succeed until the real child has emitted its diagnostic
+  // and started answering HTTP; only then does the held publication time out.
+  let rejected = json_output(command, 4);
+  assert_eq!(rejected["error"]["code"], "startup_timeout");
+  assert!(rejected["error"]["logs"]
+    .as_str()
+    .expect("logs")
+    .contains("waiting-for-route"));
+  fixture.assert_clean(false);
+  let port: u16 = fs::read_to_string(fixture.directory.join("owned.port"))
+    .expect("owned port")
+    .parse()
+    .expect("port number");
+  wait_until(|| TcpStream::connect(("127.0.0.1", port)).is_err());
+  assert!(running(fixture.backend.child.id()));
+}
+
+#[test]
+fn restarted_session_has_a_new_identity_and_old_stop_cannot_touch_it() {
+  let fixture = Fixture::new();
+  let first = json_output(fixture.detached(false), 0);
+  let first = ManagedSession::remember(&fixture, &first["session"]);
+  json_output(fixture.api(&["stop", &first.id, "--json"]), 0);
+  let second = json_output(fixture.detached(false), 0);
+  let second = ManagedSession::remember(&fixture, &second["session"]);
+  assert_ne!(
+    first.id, second.id,
+    "identity is a generation, not a reused PID"
+  );
+  assert_eq!(
+    json_output(fixture.api(&["stop", &first.id, "--json"]), 3)["error"]["code"],
+    "not_found"
+  );
+  assert_eq!(
+    json_output(fixture.api(&["list", "--json"]), 0)["sessions"][0]["session_id"],
+    second.id
+  );
+  json_output(fixture.api(&["stop", &second.id, "--json"]), 0);
+  fixture.assert_clean(false);
+  assert!(running(fixture.backend.child.id()));
+}
+
+#[test]
+fn plain_detached_start_prints_url_before_any_child_output() {
+  let fixture = Fixture::new();
+  let foreground = fixture.command("0", false);
+  let mut command = fixture.api(&["start"]);
+  command.args(foreground.get_args()).args([
+    "sh",
+    "-c",
+    "echo child-stdout; echo child-stderr >&2; sleep 60",
+  ]);
+  let output = command.output().expect("plain detached start");
+  assert!(output.status.success());
+  let listed = json_output(fixture.api(&["list", "--json"]), 0);
+  let managed = ManagedSession::remember(&fixture, &listed["sessions"][0]);
+  let stdout = String::from_utf8(output.stdout).expect("plain URL");
+  assert_eq!(
+    stdout.trim(),
+    listed["sessions"][0]["primary_route"]["url"]
+      .as_str()
+      .expect("app URL")
+  );
+  let logs = fs::read_to_string(
+    listed["sessions"][0]["log_path"]
+      .as_str()
+      .expect("managed log"),
+  )
+  .expect("child logs");
+  assert!(logs.contains("child-stdout"));
+  assert!(logs.contains("child-stderr"));
+  json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+  fixture.assert_clean(false);
+}
+
+#[test]
+fn verbose_serve_failure_keeps_bounded_terminal_diagnostics_and_cleans_collectors() {
+  let fixture = Fixture::new();
+  let mut command = fixture.detached(false);
+  command
+    .env("FAKE_SERVE_NOISE", "1")
+    .env("FAKE_SERVE_FAIL", "1");
+  let failed = json_output(command, 1);
+  assert_eq!(failed["error"]["code"], "startup_failed");
+  let logs = failed["error"]["logs"]
+    .as_str()
+    .expect("bounded Serve diagnostics");
+  assert!(logs.len() <= 65536);
+  assert!(logs.contains("final-serve-diagnostic"));
+  assert!(logs.contains("terminal-serve-error"));
+  assert!(
+    !logs.contains("dropped-diagnostic-prefix"),
+    "only the diagnostic tail is retained"
+  );
+  fixture.assert_clean(false);
+  assert_eq!(
+    json_output(fixture.api(&["list", "--json"]), 0)["sessions"],
+    serde_json::json!([])
+  );
+}
+
+#[test]
+fn verbose_serve_conflict_tail_still_triggers_retry_then_precise_cleanup() {
+  let fixture = Fixture::new();
+  let mut command = fixture.detached(false);
+  command
+    .env("FAKE_SERVE_NOISE", "1")
+    .env("FAKE_SERVE_CONFLICT_ONCE", "1");
+  let started = json_output(command, 0);
+  let managed = ManagedSession::remember(&fixture, &started["session"]);
+  assert_eq!(
+    fs::read_to_string(fixture.directory.join("serve-attempts")).expect("Serve retries"),
+    "attempt\nattempt\n"
+  );
+  json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+  fixture.assert_clean(false);
+  assert!(running(fixture.backend.child.id()));
+}
+
+#[test]
+fn detached_writer_fixture() {
+  let Some(directory) = std::env::var_os("PORTHMEUS_DETACHED_WRITER_FIXTURE") else {
+    return;
+  };
+  let directory = PathBuf::from(directory);
+  if std::env::var_os("PORTHMEUS_IS_DETACHED_WRITER").is_some() {
+    fs::write(
+      directory.join("escaped.pid"),
+      std::process::id().to_string(),
+    )
+    .expect("writer identity");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !directory.join("escaped.stop").exists() && Instant::now() < deadline {
+      std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(directory.join("escaped.done"), b"done").expect("writer completion");
+    return;
+  }
+  let mut command = Command::new(std::env::current_exe().expect("fixture executable"));
+  command
+    .args(["--exact", "detached_writer_fixture", "--nocapture"])
+    .env("PORTHMEUS_IS_DETACHED_WRITER", "1");
+  unsafe {
+    use std::os::unix::process::CommandExt;
+    command.pre_exec(|| {
+      if libc::setsid() < 0 {
+        return Err(std::io::Error::last_os_error());
+      }
+      Ok(())
+    });
+  }
+  command
+    .spawn()
+    .expect("escaped writer")
+    .wait()
+    .expect("writer exit");
+}
+
+struct EscapedWriter(PathBuf);
+
+impl Drop for EscapedWriter {
+  fn drop(&mut self) {
+    let _ = fs::write(self.0.join("escaped.stop"), b"stop");
+    if self.0.join("escaped.pid").exists() {
+      let deadline = Instant::now() + Duration::from_secs(2);
+      while !self.0.join("escaped.done").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+      }
+    }
+  }
+}
+
+#[test]
+fn managed_completion_cleans_logs_and_endpoint_without_killing_escaped_writer() {
+  for hard_kill in [false, true] {
+    let fixture = Fixture::new();
+    let _writer = EscapedWriter(fixture.directory.clone());
+    let mut command = fixture.detached(false);
+    command
+      .arg(std::env::current_exe().expect("fixture executable"))
+      .args(["--exact", "detached_writer_fixture", "--nocapture"])
+      .env("PORTHMEUS_DETACHED_WRITER_FIXTURE", &fixture.directory);
+    let started = json_output(command, 0);
+    let managed = ManagedSession::remember(&fixture, &started["session"]);
+    wait_until(|| fixture.directory.join("escaped.pid").exists());
+    let writer = read_pid(&fixture.directory.join("escaped.pid"));
+    let log = PathBuf::from(
+      started["session"]["log_path"]
+        .as_str()
+        .expect("managed log"),
+    );
+    let endpoint = log.with_extension("sock");
+    if hard_kill {
+      let locks = fixture
+        .directory
+        .join(format!("porthmeus-sessions-{}", unsafe { libc::geteuid() }));
+      let record: serde_json::Value = fs::read_dir(locks)
+        .expect("lifetime locks")
+        .map(|entry| {
+          serde_json::from_slice(&fs::read(entry.expect("lock entry").path()).expect("lock record"))
+            .expect("session record")
+        })
+        .next()
+        .expect("one owner");
+      unsafe {
+        libc::kill(
+          record["pid"].as_u64().expect("supervisor pid") as libc::pid_t,
+          libc::SIGKILL,
+        );
+      }
+    } else {
+      json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+    }
+    wait_until(|| !log.exists() && !endpoint.exists());
+    assert!(
+      running(writer),
+      "collector completion must not kill an escaped descendant"
+    );
+    assert!(!fixture.directory.join("escaped.done").exists());
+    if hard_kill {
+      fixture.prune_registry();
+    }
+    fixture.assert_clean(false);
+    fs::write(fixture.directory.join("escaped.stop"), b"stop").expect("test-owned writer shutdown");
+    wait_until(|| fixture.directory.join("escaped.done").exists());
+  }
+}
+
+#[test]
+fn owner_shutdown_does_not_depend_on_its_socket_path_or_synchronous_close_request() {
+  let fixture = Fixture::new();
+  let mut foreground = Process::start(fixture.command("0", false));
+  foreground.ready();
+  let listed = json_output(fixture.api(&["list", "--json"]), 0);
+  let id = listed["sessions"][0]["session_id"]
+    .as_str()
+    .expect("foreground identity");
+  let directory = fixture
+    .directory
+    .join(format!("porthmeus-control-{}", unsafe { libc::geteuid() }));
+  let endpoint = directory.join(format!("{id}.sock"));
+  let mut incomplete = std::os::unix::net::UnixStream::connect(&endpoint).expect("pending client");
+  incomplete
+    .write_all(format!("inspect {id}").as_bytes())
+    .expect("incomplete frame");
+  fs::remove_file(endpoint).expect("remove control pathname");
+  unsafe {
+    libc::kill(foreground.child.id() as libc::pid_t, libc::SIGTERM);
+  }
+  foreground.wait();
+  incomplete
+    .set_nonblocking(true)
+    .expect("nonblocking closed client");
+  match incomplete.read(&mut [0]) {
+    Ok(0) => {}
+    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+    result => panic!("control lifetime did not close its pending client: {result:?}"),
+  }
+  fixture.assert_clean(false);
+}
+
+#[test]
+fn malformed_or_unresponsive_control_is_an_error_not_an_empty_list() {
+  for response in [Some(b"{".as_slice()), None] {
+    let fixture = Fixture::new();
+    let started = json_output(fixture.detached(false), 0);
+    let managed = ManagedSession::remember(&fixture, &started["session"]);
+    json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+    let directory = PathBuf::from(started["session"]["log_path"].as_str().expect("log path"));
+    let endpoint = directory
+      .parent()
+      .expect("private directory")
+      .join("22222222222222222222222222222222.sock");
+    let listener =
+      std::os::unix::net::UnixListener::bind(&endpoint).expect("fake control endpoint");
+    fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).expect("private endpoint");
+    let (release, released) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+      let (mut stream, _) = listener.accept().expect("control client");
+      let mut request = Vec::new();
+      stream.read_to_end(&mut request).expect("control request");
+      match response {
+        Some(response) => stream.write_all(response).expect("malformed response"),
+        None => {
+          let _ = released.recv_timeout(Duration::from_secs(3));
+        }
+      }
+    });
+    let failed = json_output(fixture.api(&["list", "--json"]), 1);
+    assert_eq!(failed["error"]["code"], "control_unavailable");
+    assert!(failed.get("sessions").is_none());
+    let _ = release.send(());
+    thread.join().expect("control server stopped");
+  }
+}
+
+#[test]
+fn a_regular_file_named_as_an_endpoint_is_preserved_and_reported_as_corrupt_state() {
+  let fixture = Fixture::new();
+  let started = json_output(fixture.detached(false), 0);
+  let managed = ManagedSession::remember(&fixture, &started["session"]);
+  json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+  let log = PathBuf::from(started["session"]["log_path"].as_str().expect("log path"));
+  let id = "33333333333333333333333333333333";
+  let endpoint = log
+    .parent()
+    .expect("private directory")
+    .join(format!("{id}.sock"));
+  fs::write(&endpoint, b"not a socket").expect("unrelated regular file");
+  assert_eq!(
+    json_output(fixture.api(&["list", "--json"]), 1)["error"]["code"],
+    "control_unavailable"
+  );
+  assert_eq!(
+    json_output(fixture.api(&["stop", id, "--json"]), 1)["error"]["code"],
+    "control_unavailable"
+  );
+  assert_eq!(
+    fs::read(endpoint).expect("file was not deleted"),
+    b"not a socket"
+  );
+}
+
+#[test]
+fn sole_http_error_status_fallback_gets_a_fresh_publication_budget() {
+  for status in ["401 Unauthorized", "500 Internal Server Error"] {
+    let fixture = Fixture::new();
+    let owned_port = fixture.directory.join("owned.port");
+    let mut command = fixture.api(&["start", "--json", "--timeout", "1s", "--tailscale-cli"]);
+    command
+      .arg(fixture.directory.join("tailscale"))
+      .arg(std::env::current_exe().expect("server fixture executable"))
+      .args(["--exact", "server_fixture", "--nocapture"])
+      .env("PORTHMEUS_SERVER_FIXTURE", &owned_port)
+      .env("PORTHMEUS_SERVER_STATUS", status);
+    let started = json_output(command, 0);
+    let managed = ManagedSession::remember(&fixture, &started["session"]);
+    let port: u16 = fs::read_to_string(&owned_port)
+      .expect("owned port")
+      .parse()
+      .expect("port number");
+    assert_eq!(started["session"]["primary_route"]["local_port"], port);
+    json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+    wait_until(|| TcpStream::connect(("127.0.0.1", port)).is_err());
+    fixture.assert_clean(false);
+  }
+}
+
+#[test]
+fn stopping_unpublished_config_never_announces_a_route_or_stops_the_external_target() {
+  let fixture = Fixture::new();
+  let mut command = fixture.command("0", false);
+  command.env("FAKE_HOLD_SERVE", "1");
+  let mut foreground = Process::start(command);
+  // Data before the commit marker is only a pending config, never readiness.
+  wait_until(|| fixture.directory.join("route.json").exists());
+  let listed = json_output(fixture.api(&["list", "--json"]), 0);
+  let session = &listed["sessions"][0];
+  assert!(session["primary_route"].is_null());
+  let id = session["session_id"].as_str().expect("starting session id");
+  json_output(fixture.api(&["stop", id, "--json"]), 0);
+  assert_eq!(foreground.wait().code(), Some(128 + libc::SIGTERM));
+  assert!(!foreground.finished_output().contains("Porthmeus URL:"));
+  fixture.assert_clean(false);
+  assert!(running(fixture.backend.child.id()));
+}
+
+#[test]
+fn child_exit_four_remains_operational_even_when_cleanup_crosses_startup_budget() {
+  let fixture = Fixture::new();
+  let mut command = fixture.api(&["start", "--json", "--timeout", "1s", "--tailscale-cli"]);
+  command
+    .arg(fixture.directory.join("tailscale"))
+    .args(["--target", &format!("http://127.0.0.1:{}", fixture.port)])
+    .env("FAKE_HOLD_SERVE", "1")
+    .env("FAKE_CLEANUP_DELAY", "2.2");
+  let gate = fixture.child_gate(&mut command);
+  let mut launcher = Process::start(command);
+  let mut child = accept_child(&gate);
+  wait_until(|| fixture.directory.join("serve.pid").exists());
+  child
+    .write_all(&[4])
+    .expect("release child exit4 after Serve installs its trap");
+  let failed = launcher.json(1);
+  assert_eq!(failed["error"]["code"], "startup_failed");
+  assert!(failed["error"]["logs"]
+    .as_str()
+    .expect("child logs")
+    .contains("child-exit-4"));
+  fixture.assert_clean(false);
+}
+
+fn accept_child(listener: &std::os::unix::net::UnixListener) -> std::os::unix::net::UnixStream {
+  let mut stream = None;
+  wait_until(|| match listener.accept() {
+    Ok((accepted, _)) => {
+      stream = Some(accepted);
+      true
+    }
+    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+    Err(error) => panic!("accept child gate: {error}"),
+  });
+  let mut stream = stream.expect("child connected");
+  assert_eq!(read_gate_byte(&mut stream), b'r');
+  stream
+}
+
+fn read_gate_byte(stream: &mut std::os::unix::net::UnixStream) -> u8 {
+  stream
+    .set_nonblocking(true)
+    .expect("nonblocking child gate");
+  let mut byte = [0];
+  wait_until(|| match stream.read(&mut byte) {
+    Ok(0) => panic!("child gate closed before acknowledgment"),
+    Ok(_) => true,
+    Err(error)
+      if matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+      ) =>
+    {
+      false
+    }
+    Err(error) => panic!("read child gate: {error}"),
+  });
+  byte[0]
+}
+
+#[test]
+fn gated_child_fixture() {
+  let Some(path) = std::env::var_os("PORTHMEUS_CHILD_GATE") else {
+    return;
+  };
+  let mut stream = std::os::unix::net::UnixStream::connect(path).expect("parent gate");
+  stream.write_all(b"r").expect("child ready acknowledgment");
+  let code = read_gate_byte(&mut stream);
+  eprintln!("child-exit-{code}");
+  std::process::exit(i32::from(code));
 }

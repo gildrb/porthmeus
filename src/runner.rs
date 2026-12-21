@@ -8,9 +8,11 @@ use crate::serve::{serve_command, RESERVED_FUNNEL_PORTS};
 use crate::session::{Acquisition, SessionLock};
 use crate::signal::Events;
 use crate::tailscale::{self, ServeConfig, Tailscale};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
+use std::os::fd::OwnedFd;
 use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -25,40 +27,54 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_SERVE_ATTEMPTS: usize = 4;
 
 /// Foreground `tailscale serve` CLI, used only without a LocalAPI socket.
-/// Its output goes to an unlinked temporary file, read only after it exits:
-/// no capture threads and no buffered copy while it runs.
+/// Its latest 64 KiB of stdout/stderr are drained into a private unlinked file;
+/// the collector is finished before diagnostics are read.
 struct ServeProcess {
   process: ChildProcess,
   output: File,
+  capture: crate::control::TailCapture,
 }
 
 impl ServeProcess {
   fn start(cli: &Path, https_port: u16, bridge: &str, lock: RawFd) -> Result<Self, String> {
     let output = unlinked_temp_file()?;
-    let stdout = output
-      .try_clone()
-      .map_err(|error| format!("start Tailscale Serve: {error}"))?;
-    let stderr = output
-      .try_clone()
-      .map_err(|error| format!("start Tailscale Serve: {error}"))?;
+    let (capture, writer) = crate::control::TailCapture::start(&output)?;
+    let stdout = OwnedFd::from(
+      writer
+        .try_clone()
+        .map_err(|error| format!("start Tailscale Serve capture: {error}"))?,
+    );
+    let stderr = OwnedFd::from(writer);
     let command = serve_command(cli, https_port, bridge);
     let (mut builder, control) = ChildProcess::command(&command, Some(lock), libc::SIGINT)?;
-    builder.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    builder
+      .stdin(Stdio::null())
+      .stdout(Stdio::from(stdout))
+      .stderr(Stdio::from(stderr));
     let process = ChildProcess::start(builder, control)
       .map_err(|error| format!("start Tailscale Serve: {error}"))?;
-    Ok(Self { process, output })
+    Ok(Self {
+      process,
+      output,
+      capture,
+    })
   }
 
   fn read_output(&mut self) -> String {
+    let capture_error = self.capture.finish().err();
     let mut bytes = Vec::new();
     let read = self
       .output
       .rewind()
       .and_then(|()| self.output.read_to_end(&mut bytes));
-    match read {
+    let mut output = match read {
       Ok(_) => String::from_utf8_lossy(&bytes).into_owned(),
       Err(error) => format!("(could not read Tailscale Serve output: {error})\n"),
+    };
+    if let Some(error) = capture_error {
+      output.push_str(&format!("\n(Tailscale Serve capture: {error})\n"));
     }
+    output
   }
 
   /// None while running; Some(output) once the CLI exited.
@@ -169,52 +185,98 @@ enum Exit {
   Failed(Failure),
 }
 
+impl Exit {
+  fn outcome(&self) -> RunOutcome {
+    match self {
+      Self::Signal(signal) => RunOutcome::Exited(128 + signal),
+      Self::ChildExited(code) => RunOutcome::Exited(*code),
+      Self::Idle => RunOutcome::Exited(0),
+      Self::Failed(failure) => failure.outcome(),
+    }
+  }
+}
+
+/// Private supervisor provenance; child exit codes never stand in for timeouts.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) enum RunOutcome {
+  Exited(i32),
+  TimedOut,
+}
+
+impl RunOutcome {
+  pub(crate) fn code(self) -> i32 {
+    match self {
+      Self::Exited(code) => code,
+      Self::TimedOut => 1,
+    }
+  }
+}
+
 pub fn run(args: Vec<String>) -> i32 {
+  run_with_outcome(args).code()
+}
+
+pub(crate) fn run_with_outcome(args: Vec<String>) -> RunOutcome {
   if args.first().map(String::as_str) == Some(crate::guardian::INTERNAL) {
-    return crate::guardian::run(&args[1..]);
+    return RunOutcome::Exited(crate::guardian::run(&args[1..]));
   }
   let mut stderr = std::io::stderr();
   match parse_config(&args) {
     Ok(ParseOutcome::Help) => {
       print!("{}", crate::cli::usage_text());
-      0
+      RunOutcome::Exited(0)
     }
     Ok(ParseOutcome::Version(version)) => {
       println!("{version}");
-      0
+      RunOutcome::Exited(0)
     }
     Ok(ParseOutcome::Config(config)) => run_config(config),
-    Ok(ParseOutcome::Urls(port)) => urls(port),
-    Ok(ParseOutcome::Dashboard) => crate::dashboard::run(),
+    Ok(ParseOutcome::Urls(port)) => RunOutcome::Exited(urls(port)),
+    Ok(ParseOutcome::Dashboard) => RunOutcome::Exited(crate::dashboard::run()),
     Err(error) => {
       let _ = writeln!(stderr, "porthmeus: {error}");
-      2
+      RunOutcome::Exited(2)
     }
   }
 }
 
-struct Failure {
-  code: i32,
-  message: Option<String>,
+enum Failure {
+  Error(String),
+  Plain(i32),
+  TimedOut(String),
 }
 
 impl Failure {
   fn error(message: impl Into<String>) -> Self {
-    Self {
-      code: 1,
-      message: Some(message.into()),
-    }
+    Self::Error(message.into())
   }
 
   fn plain(code: i32) -> Self {
-    Self {
-      code,
-      message: None,
+    Self::Plain(code)
+  }
+
+  fn outcome(&self) -> RunOutcome {
+    match self {
+      Self::Plain(code) => RunOutcome::Exited(*code),
+      Self::Error(_) => RunOutcome::Exited(1),
+      Self::TimedOut(_) => RunOutcome::TimedOut,
     }
+  }
+
+  fn report(self, stderr: &mut dyn Write) -> RunOutcome {
+    let outcome = self.outcome();
+    let message = match self {
+      Self::Plain(_) => return outcome,
+      Self::Error(message) | Self::TimedOut(message) => message,
+    };
+    if crate::signal::last_signal() == 0 {
+      let _ = writeln!(stderr, "porthmeus: {message}");
+    }
+    outcome
   }
 }
 
-fn run_config(c: Config) -> i32 {
+fn run_config(c: Config) -> RunOutcome {
   let mut stdout = std::io::stdout();
   let mut stderr = std::io::stderr();
   let session = match SessionLock::acquire(&c) {
@@ -228,32 +290,25 @@ fn run_config(c: Config) -> i32 {
         "porthmeus: reusing the existing session; publication options and idle timeout \
          belong to its original invocation"
       );
-      return 0;
+      return RunOutcome::Exited(0);
     }
     Err(error) => {
       let _ = writeln!(stderr, "porthmeus: {error}");
-      return 1;
+      return RunOutcome::Exited(1);
     }
   };
   let events = match Events::install(&[]) {
     Ok(events) => events,
     Err(error) => {
       let _ = writeln!(stderr, "porthmeus: {error}");
-      return 1;
+      return RunOutcome::Exited(1);
     }
   };
 
   let outcome = supervise(&c, &events, &mut stdout, &session);
   match outcome {
-    Ok(()) => 0,
-    Err(failure) => {
-      if let Some(message) = failure.message {
-        if crate::signal::last_signal() == 0 {
-          let _ = writeln!(stderr, "porthmeus: {message}");
-        }
-      }
-      failure.code
-    }
+    Ok(()) => RunOutcome::Exited(0),
+    Err(failure) => failure.report(&mut stderr),
   }
 }
 
@@ -299,6 +354,7 @@ fn supervise(
     requested_port: c.port,
     config: &initial,
     deadline: Instant::now() + c.timeout,
+    phase_timeout: c.timeout,
     ignore: &c.ignore,
     command: c.command.join(" "),
     session,
@@ -307,6 +363,11 @@ fn supervise(
   };
   let terminal = child_state.as_ref().is_some_and(|child| child.terminal);
   let (exit, route) = run.execute(stdout, c.target.clone(), &mut child_state);
+  // Publish terminal provenance before cleanup can outlive a launcher's
+  // deadline: a child exit4 must never be guessed to mean a timeout.
+  if let Err(error) = session.finish(exit.outcome()) {
+    let _ = writeln!(std::io::stderr(), "porthmeus: {error}");
+  }
   // A duplicate must not reuse URLs whose cleanup has begun.
   let _ = session.publish(&[]);
   // Stop the dev command first, then remove its route, as before.
@@ -339,10 +400,9 @@ fn supervise(
     route.stop(&mut std::io::stderr(), ready);
     crate::registry::remove();
   }
-  if failure.code == 0 {
-    Ok(())
-  } else {
-    Err(failure)
+  match failure {
+    Failure::Plain(0) => Ok(()),
+    failure => Err(failure),
   }
 }
 
@@ -358,6 +418,7 @@ struct Run<'a> {
   /// The Serve config before this run, for choosing free HTTPS ports.
   config: &'a ServeConfig,
   deadline: Instant,
+  phase_timeout: Duration,
   ignore: &'a [u16],
   /// The dev command, recorded with the routes so a reader can tell two
   /// sessions apart.
@@ -372,7 +433,7 @@ impl Run<'_> {
   /// something ends the run. Returns the route (and whether it became
   /// ready) so the caller removes it after stopping the dev command.
   fn execute(
-    &self,
+    mut self,
     stdout: &mut dyn Write,
     target: Option<TargetUrl>,
     child_state: &mut Option<ChildProcess>,
@@ -384,13 +445,28 @@ impl Run<'_> {
         Err(exit) => return (exit, None),
       },
     };
+    // Target selection ends discovery; publication gets its own bounded
+    // phase, including a sole non-success HTTP candidate chosen at the edge.
+    self.deadline = Instant::now() + self.phase_timeout;
+    if let Err(exit) = self.check_startup() {
+      return (exit, None);
+    }
     let published = match self.plan_routes(&target, child_state) {
       Ok(published) => published,
       Err(exit) => return (exit, None),
     };
     let routes: Vec<PublishedRoute> = published.iter().map(|(route, _)| route.clone()).collect();
     let route = match self.tailscale {
-      Tailscale::Local(api) => api.open_route(&routes).map(Route::Local),
+      Tailscale::Local(api) => api
+        .open_route_until(&routes, self.deadline, self.events)
+        .map(Route::Local)
+        .map_err(|error| match error {
+          crate::localapi::PublishError::TimedOut => {
+            timed_out("Tailscale Serve publication timed out before readiness")
+          }
+          crate::localapi::PublishError::Interrupted(signal) => Exit::Signal(signal),
+          crate::localapi::PublishError::Failed(message) => failed(message),
+        }),
       Tailscale::Cli(cli) => match routes.first() {
         Some(primary) => ServeProcess::start(
           cli,
@@ -407,15 +483,19 @@ impl Run<'_> {
             attempts: 1,
             retry_at: None,
           })
-        }),
+        })
+        .map_err(failed),
         None => return (failed("no route to publish"), None),
       },
     };
     let mut route = match route {
       Ok(route) => route,
-      Err(error) => return (failed(error), None),
+      Err(exit) => return (exit, None),
     };
     let mut ready = false;
+    if let Err(exit) = self.check_startup() {
+      return (exit, Some((route, ready)));
+    }
     if matches!(route, Route::Local(_)) {
       self.activity.start();
       let recorded: Vec<crate::registry::Route> = published
@@ -432,8 +512,8 @@ impl Run<'_> {
         let _ = writeln!(std::io::stderr(), "porthmeus: {error}");
       }
       for (published, target) in &published {
-        if let Err(failure) = announce(stdout, &published.authority, target) {
-          return (Exit::Failed(failure), Some((route, ready)));
+        if let Err(exit) = self.announce(stdout, &published.authority, target) {
+          return (exit, Some((route, ready)));
         }
       }
       ready = true;
@@ -442,16 +522,41 @@ impl Run<'_> {
     (exit, Some((route, ready)))
   }
 
-  /// One bridge and one HTTPS port per exposed loopback port: the app's
-  /// first, then every other listener the dev server holds, each under its
-  /// own port number when Tailscale Serve has it free.
+  fn check_startup(&self) -> Result<(), Exit> {
+    if let Some(signal) = self.events.peek_signal() {
+      return Err(Exit::Signal(signal));
+    }
+    if Instant::now() >= self.deadline {
+      return Err(timed_out("server startup timed out before route readiness"));
+    }
+    Ok(())
+  }
+
+  fn announce(
+    &self,
+    stdout: &mut dyn Write,
+    authority: &str,
+    target: &TargetUrl,
+  ) -> Result<(), Exit> {
+    self.check_startup()?;
+    writeln!(
+      stdout,
+      "Porthmeus URL: https://{authority}/\nLocal target: {}",
+      target.url()
+    )
+    .and_then(|()| stdout.flush())
+    .map_err(|error| failed(error.to_string()))
+  }
+
+  /// Plan only published routes: the primary, then owned helper listeners
+  /// when using LocalAPI. CLI Serve publishes the primary alone.
   fn plan_routes(
     &self,
     target: &TargetUrl,
     child_state: &Option<ChildProcess>,
   ) -> Result<Vec<(PublishedRoute, TargetUrl)>, Exit> {
     let mut targets = vec![target.clone()];
-    if let Some(child) = child_state {
+    if let (Tailscale::Local(_), Some(child)) = (self.tailscale, child_state) {
       targets.extend(discovery::other_targets(child.pid, target.port));
     }
     let mut taken = BTreeSet::new();
@@ -501,11 +606,11 @@ impl Run<'_> {
           // A server that answers `/` with neither 2xx nor 3xx, such
           // as an API: chosen once nothing better came by the deadline.
           [sole] => discovery::target(sole).map_err(failed),
-          [] => Err(failed(
+          [] => Err(timed_out(
             "no loopback HTTP listener found before timeout; bind to localhost \
              or select --target",
           )),
-          _ => Err(failed(format!(
+          _ => Err(timed_out(format!(
             "multiple child HTTP listeners found but none answered GET / with 2xx or 3xx \
              before timeout: {}; select one with --target, or leave a helper server out \
              with --ignore",
@@ -610,13 +715,10 @@ impl CliRoute {
     if *ready {
       return Ok(None);
     }
-    if now >= run.deadline {
-      return Err(failed(
-        "Tailscale Serve startup timed out; check HTTPS setup and permissions",
-      ));
-    }
+    run.check_startup()?;
     let authority = authority(run.dns_name, self.https_port);
     let status = tailscale::read_serve_config(&self.cli).map_err(failed)?;
+    run.check_startup()?;
     if status.owns_route(&authority, &self.bridge_url) {
       run.activity.start();
       let recorded = [crate::registry::Route {
@@ -627,7 +729,7 @@ impl CliRoute {
       if let Err(error) = crate::registry::write(&run.command, &recorded) {
         let _ = writeln!(std::io::stderr(), "porthmeus: {error}");
       }
-      announce(stdout, &authority, target).map_err(Exit::Failed)?;
+      run.announce(stdout, &authority, target)?;
       *ready = true;
       return Ok(None);
     }
@@ -647,19 +749,13 @@ fn failed(message: impl Into<String>) -> Exit {
   Exit::Failed(Failure::error(message))
 }
 
+fn timed_out(message: impl Into<String>) -> Exit {
+  Exit::Failed(Failure::TimedOut(message.into()))
+}
+
 /// The authority a published route answers on.
 fn authority(dns_name: &str, https_port: u16) -> String {
   format!("{dns_name}:{https_port}")
-}
-
-fn announce(stdout: &mut dyn Write, authority: &str, target: &TargetUrl) -> Result<(), Failure> {
-  writeln!(
-    stdout,
-    "Porthmeus URL: https://{authority}/\nLocal target: {}",
-    target.url()
-  )
-  .and_then(|()| stdout.flush())
-  .map_err(|error| Failure::error(error.to_string()))
 }
 
 /// The HTTPS port for a local port: the same number when Tailscale Serve and
@@ -771,5 +867,47 @@ mod tests {
   fn steps_past_the_funnel_reservations() {
     let empty = config("null");
     assert_eq!(published_port(8443, &empty, &BTreeSet::new()), Ok(8444));
+  }
+
+  #[test]
+  fn serve_capture_bounds_disk_and_preserves_the_final_diagnostic_after_eof() {
+    let mut output = unlinked_temp_file().expect("private capture file");
+    let (mut capture, mut writer) =
+      crate::control::TailCapture::start(&output).expect("bounded collector");
+    writer.write_all(b"old-prefix").expect("old diagnostic");
+    writer
+      .write_all(&vec![b'x'; 200_000])
+      .expect("verbose CLI output");
+    writer
+      .write_all(b"final diagnostic: etag mismatch\n")
+      .expect("terminal diagnostic");
+    drop(writer);
+    capture.finish().expect("drain through EOF");
+    assert_eq!(output.metadata().expect("capture metadata").len(), 65536);
+    output.rewind().expect("read retained tail");
+    let mut tail = String::new();
+    output.read_to_string(&mut tail).expect("diagnostic tail");
+    assert!(!tail.contains("old-prefix"));
+    assert!(tail.ends_with("final diagnostic: etag mismatch\n"));
+  }
+
+  #[test]
+  fn serve_capture_finish_cannot_hang_on_an_inherited_open_writer() {
+    let output = unlinked_temp_file().expect("private capture file");
+    let (mut capture, mut writer) =
+      crate::control::TailCapture::start(&output).expect("bounded collector");
+    writer
+      .write_all(b"last available diagnostic")
+      .expect("CLI output");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+      sender.send(capture.finish()).expect("completion receiver");
+    });
+    receiver
+      .recv_timeout(Duration::from_secs(2))
+      .expect("collector stops even if a descendant retained stdout")
+      .expect("all available diagnostics drained");
+    drop(writer);
+    thread.join().expect("collector owner joined");
   }
 }

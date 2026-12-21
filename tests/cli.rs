@@ -183,3 +183,91 @@ fn idle_timeout_rejects_invalid_values() {
     );
   }
 }
+
+#[test]
+fn machine_start_preserves_exact_child_argv() {
+  use porthmeus::cli::{parse_entry, Entry};
+  let Entry::Start {
+    config,
+    args: forwarded,
+    json,
+  } = parse_entry(&args(&[
+    "start",
+    "--json",
+    "--timeout",
+    "2s",
+    "--",
+    "sh",
+    "-c",
+    "echo --json",
+    "--json",
+  ]))
+  .expect("start syntax")
+  else {
+    panic!("expected detached start");
+  };
+  assert!(json);
+  assert_eq!(config.command, args(&["sh", "-c", "echo --json", "--json"]));
+  assert_eq!(
+    forwarded,
+    args(&["--timeout", "2s", "--", "sh", "-c", "echo --json", "--json"])
+  );
+}
+
+#[test]
+fn machine_lookup_accepts_json_on_either_side_of_port() {
+  use porthmeus::cli::{parse_entry, Entry};
+  for input in [
+    args(&["url", "--json", "5173"]),
+    args(&["url", "5173", "--json"]),
+  ] {
+    assert!(matches!(
+      parse_entry(&input).expect("JSON lookup"),
+      Entry::List {
+        json: true,
+        port: Some(5173)
+      }
+    ));
+  }
+  assert!(matches!(
+    parse_entry(&args(&["url", "5173"])).expect("plain lookup"),
+    Entry::Foreground
+  ));
+}
+
+#[test]
+fn machine_usage_errors_retain_output_format() {
+  use porthmeus::cli::parse_entry;
+  for input in [
+    args(&["list", "--json", "extra"]),
+    args(&["url", "--json", "not-a-port"]),
+    args(&["stop", "--json"]),
+    args(&["start", "--json", "--timeout", "0s", "sh"]),
+  ] {
+    assert!(
+      parse_entry(&input)
+        .expect_err("invalid machine syntax")
+        .json
+    );
+  }
+}
+
+#[test]
+fn bundled_skill_is_an_explicit_command() {
+  use porthmeus::cli::{parse_entry, Entry};
+  assert!(matches!(parse_entry(&args(&["skill"])), Ok(Entry::Skill)));
+  assert!(parse_entry(&args(&["skill", "extra"])).is_err());
+  assert!(usage_text().contains("porthmeus skill"));
+}
+
+#[test]
+fn machine_child_json_flag_does_not_change_parent_output_format() {
+  use porthmeus::cli::{parse_entry, Entry};
+  let Entry::Start { config, json, .. } =
+    parse_entry(&args(&["start", "--timeout", "2s", "sh", "--json"])).expect("start command")
+  else {
+    panic!("expected start");
+  };
+  assert!(!json);
+  assert_eq!(config.command, args(&["sh", "--json"]));
+}

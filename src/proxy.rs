@@ -57,10 +57,50 @@ impl Activity {
     last.map(|last| timeout.saturating_sub(last.elapsed()))
   }
 }
+/// Validated loopback candidates, in resolver order, shared by every worker.
+pub(crate) struct Backend {
+  first: SocketAddr,
+  remaining: Vec<SocketAddr>,
+}
+
+impl Backend {
+  pub(crate) fn resolve(authority: &str) -> Result<Self, String> {
+    let addresses = authority
+      .to_socket_addrs()
+      .map_err(|error| format!("resolve {authority}: {error}"))?;
+    Self::from_addresses(addresses).map_err(|error| format!("{error} for {authority}"))
+  }
+
+  fn from_addresses(mut addresses: impl Iterator<Item = SocketAddr>) -> Result<Self, &'static str> {
+    let first = addresses.next().ok_or("no address")?;
+    let remaining: Vec<_> = addresses.collect();
+    if !first.ip().is_loopback() || remaining.iter().any(|address| !address.ip().is_loopback()) {
+      return Err("non-loopback address");
+    }
+    Ok(Self { first, remaining })
+  }
+
+  /// Select the first TCP success, never restarting the budget for a new address.
+  pub(crate) fn connect(&self, timeout: Duration) -> std::io::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    let mut connection = TcpStream::connect_timeout(&self.first, timeout);
+    for address in &self.remaining {
+      if connection.is_ok() {
+        break;
+      }
+      let remaining = deadline.saturating_duration_since(Instant::now());
+      if remaining.is_zero() {
+        break;
+      }
+      connection = TcpStream::connect_timeout(address, remaining);
+    }
+    connection
+  }
+}
 
 /// Read-only per-route settings.
 struct Shared {
-  backend: SocketAddr,
+  backend: Backend,
   /// `host:port` of the target, sent as Host and matched in Location.
   target_host: String,
   authority: String,
@@ -94,11 +134,7 @@ impl Bridge {
     activity: Arc<Activity>,
   ) -> Result<(Self, u16), String> {
     let target_host = format!("{}:{}", target.host, target.port);
-    let backend = target_host
-      .to_socket_addrs()
-      .map_err(|error| format!("resolve {target_host}: {error}"))?
-      .next()
-      .ok_or_else(|| format!("no address for {target_host}"))?;
+    let backend = Backend::resolve(&target_host)?;
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
     let port = listener
       .local_addr()
@@ -299,7 +335,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
     }
   }
   shared.activity.record();
-  let backend = match TcpStream::connect_timeout(&shared.backend, BACKEND_CONNECT_TIMEOUT) {
+  let backend = match shared.backend.connect(BACKEND_CONNECT_TIMEOUT) {
     Ok(backend) => backend,
     Err(_) => {
       let _ = write_simple_response(&mut stream, 502, "Development server is not ready");
@@ -702,11 +738,101 @@ mod tests {
 
   fn shared() -> Shared {
     Shared {
-      backend: "127.0.0.1:3000".parse().expect("address"),
+      backend: Backend::resolve("127.0.0.1:3000").expect("loopback backend"),
       target_host: "127.0.0.1:3000".to_string(),
       authority: AUTHORITY.to_string(),
       activity: Arc::new(Activity::default()),
     }
+  }
+
+  #[test]
+  fn backend_rejects_empty_or_any_non_loopback_candidate() {
+    for candidates in [
+      vec![],
+      vec!["192.0.2.1:3000"],
+      vec!["127.0.0.1:3000", "192.0.2.1:3000"],
+      vec!["[2001:db8::1]:3000", "[::1]:3000"],
+    ] {
+      let addresses = candidates
+        .into_iter()
+        .map(|address| address.parse().expect("address"));
+      assert!(Backend::from_addresses(addresses).is_err());
+    }
+  }
+
+  #[test]
+  fn backend_tries_the_other_loopback_family_after_connection_failure() {
+    for (unavailable, available) in [("[::1]:0", "127.0.0.1:0"), ("127.0.0.1:0", "[::1]:0")] {
+      let listener = TcpListener::bind(available).expect("isolated backend");
+      let address = listener.local_addr().expect("backend address");
+      let backend = Backend::from_addresses(
+        [unavailable.parse().expect("unavailable address"), address].into_iter(),
+      )
+      .expect("loopback candidates");
+      let stream = backend
+        .connect(Duration::from_millis(100))
+        .expect("other family");
+      assert_eq!(stream.peer_addr().expect("selected address"), address);
+      let (accepted, _) = listener.accept().expect("selected backend");
+      assert_eq!(accepted.local_addr().expect("accepted address"), address);
+    }
+  }
+
+  #[test]
+  fn backend_keeps_the_first_tcp_success_and_its_connection_error() {
+    let first = TcpListener::bind("127.0.0.1:0").expect("first backend");
+    let second = TcpListener::bind("127.0.0.1:0").expect("second backend");
+    second.set_nonblocking(true).expect("nonblocking listener");
+    let first_address = first.local_addr().expect("first address");
+    let second_address = second.local_addr().expect("second address");
+    let backend =
+      Backend::from_addresses([first_address, second_address].into_iter()).expect("candidates");
+    let stream = backend
+      .connect(Duration::from_millis(100))
+      .expect("first backend");
+    assert_eq!(stream.peer_addr().expect("selected address"), first_address);
+    assert_eq!(
+      second.accept().expect_err("no fallback connection").kind(),
+      ErrorKind::WouldBlock
+    );
+
+    let backend = Backend::from_addresses(
+      [
+        "127.0.0.1:0".parse().expect("address"),
+        "[::1]:0".parse().expect("address"),
+      ]
+      .into_iter(),
+    )
+    .expect("unavailable loopback candidates");
+    let error = backend
+      .connect(Duration::from_millis(100))
+      .expect_err("no listener");
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+    assert!(
+      error.raw_os_error().is_some(),
+      "retain the socket error cause"
+    );
+  }
+
+  #[test]
+  fn exhausted_backend_connect_budget_does_not_try_later_addresses() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("isolated backend");
+    listener
+      .set_nonblocking(true)
+      .expect("nonblocking listener");
+    let backend = Backend::from_addresses(
+      [
+        "127.0.0.1:0".parse().expect("unavailable address"),
+        listener.local_addr().expect("backend address"),
+      ]
+      .into_iter(),
+    )
+    .expect("loopback candidates");
+    assert!(backend.connect(Duration::ZERO).is_err());
+    assert_eq!(
+      listener.accept().expect_err("budget exhausted").kind(),
+      ErrorKind::WouldBlock
+    );
   }
 
   #[test]

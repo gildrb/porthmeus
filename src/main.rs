@@ -6,6 +6,6 @@ fn main() {
   unsafe {
     libc::mallopt(libc::M_ARENA_MAX, 1);
   }
-  let exit_code = porthmeus::runner::run(std::env::args().skip(1).collect());
+  let exit_code = porthmeus::control::run(std::env::args().skip(1).collect());
   std::process::exit(exit_code);
 }

@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -61,6 +61,14 @@ impl Events {
     }
   }
 
+  /// Observes a pending termination signal without consuming it.
+  pub fn peek_signal(&self) -> Option<i32> {
+    match PENDING_SIGNAL.load(Ordering::SeqCst) {
+      0 => None,
+      signal => Some(signal),
+    }
+  }
+
   /// Sleeps until a signal arrives or the timeout passes; `None` waits
   /// indefinitely.
   pub fn wait(&self, timeout: Option<Duration>) {
@@ -75,44 +83,73 @@ impl Events {
   /// When given more than `MAX_EXTRA` descriptors.
   pub fn wait_with(&self, extra: &[libc::c_int], timeout: Option<Duration>) -> [bool; MAX_EXTRA] {
     assert!(extra.len() <= MAX_EXTRA, "too many descriptors to wait on");
-    let blank = libc::pollfd {
-      fd: -1,
-      events: libc::POLLIN,
-      revents: 0,
-    };
-    let mut fds = [blank; MAX_EXTRA + 1];
-    fds[0].fd = self.read_fd;
-    for (slot, fd) in fds[1..].iter_mut().zip(extra) {
-      slot.fd = *fd;
+    let mut watched = [(-1, libc::POLLIN); MAX_EXTRA];
+    for (slot, &fd) in watched.iter_mut().zip(extra) {
+      slot.0 = fd;
     }
-    let millis = match timeout {
+    poll_with(Some(self), &watched, timeout).unwrap_or([false; MAX_EXTRA])
+  }
+
+  fn drain(&self) {
+    let mut buffer = [0u8; 64];
+    while unsafe { libc::read(self.read_fd, buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+  }
+}
+
+/// One fixed-capacity poll boundary for signal-aware IO and owner lifetimes.
+/// Without a signal observer, EINTR retries retain the original absolute cap.
+pub(crate) fn poll_with(
+  events: Option<&Events>,
+  extra: &[(libc::c_int, libc::c_short); MAX_EXTRA],
+  timeout: Option<Duration>,
+) -> std::io::Result<[bool; MAX_EXTRA]> {
+  let blank = libc::pollfd {
+    fd: -1,
+    events: libc::POLLIN,
+    revents: 0,
+  };
+  let mut fds = [blank; MAX_EXTRA + 1];
+  fds[0].fd = events.map_or(-1, |events| events.read_fd);
+  for (slot, &(fd, interests)) in fds[1..].iter_mut().zip(extra) {
+    slot.fd = fd;
+    slot.events = interests;
+  }
+  let deadline = timeout
+    .map(|duration| Instant::now() + duration.min(Duration::from_millis(libc::c_int::MAX as u64)));
+  loop {
+    let millis = match deadline {
       None => -1,
-      Some(duration) => {
+      Some(deadline) => {
+        let duration = deadline.saturating_duration_since(Instant::now());
         let rounded = duration
           .as_millis()
           .saturating_add(u128::from(duration.subsec_nanos() % 1_000_000 != 0));
         libc::c_int::try_from(rounded).unwrap_or(libc::c_int::MAX)
       }
     };
-    // Unused slots stay -1, which poll(2) skips.
-    let count = fds.len() as libc::nfds_t;
-    let mut ready = [false; MAX_EXTRA];
-    // A non-positive result is a timeout, or EINTR from a handler whose
-    // byte is still queued for the next call.
-    if unsafe { libc::poll(fds.as_mut_ptr(), count, millis) } > 0 {
-      if fds[0].revents != 0 {
-        self.drain();
+    let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+    if result < 0 {
+      let error = std::io::Error::last_os_error();
+      if error.kind() != std::io::ErrorKind::Interrupted {
+        return Err(error);
       }
-      for (flag, slot) in ready.iter_mut().zip(&fds[1..]) {
-        *flag = slot.revents != 0;
+      if events.is_none() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+          return Ok([false; MAX_EXTRA]);
+        }
+        continue;
       }
     }
-    ready
-  }
-
-  fn drain(&self) {
-    let mut buffer = [0u8; 64];
-    while unsafe { libc::read(self.read_fd, buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+    if fds[0].revents != 0 {
+      if let Some(events) = events {
+        events.drain();
+      }
+    }
+    let mut ready = [false; MAX_EXTRA];
+    for (flag, slot) in ready.iter_mut().zip(&fds[1..]) {
+      *flag = slot.revents != 0;
+    }
+    return Ok(ready);
   }
 }
 
@@ -173,4 +210,84 @@ pub fn process_group_alive(process_group_id: u32) -> bool {
     return true;
   }
   std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::io::{Read, Write};
+  use std::os::fd::AsRawFd;
+  use std::os::unix::net::UnixStream;
+
+  #[test]
+  fn poll_preserves_indices_negative_fds_and_directional_interests() {
+    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    writer.write_all(b"x").unwrap();
+    let ready = poll_with(
+      None,
+      &[(-1, libc::POLLIN), (reader.as_raw_fd(), libc::POLLIN)],
+      Some(Duration::ZERO),
+    )
+    .unwrap();
+    assert_eq!(ready, [false, true]);
+    let writable = poll_with(
+      None,
+      &[(writer.as_raw_fd(), libc::POLLOUT), (-1, libc::POLLIN)],
+      Some(Duration::ZERO),
+    )
+    .unwrap();
+    assert_eq!(writable, [true, false]);
+    let mut byte = [0];
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [b'x']);
+  }
+
+  #[test]
+  fn poll_reports_hangup_without_consuming_the_eof() {
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    drop(writer);
+    assert_eq!(
+      poll_with(
+        None,
+        &[(reader.as_raw_fd(), libc::POLLIN), (-1, libc::POLLIN)],
+        Some(Duration::ZERO),
+      )
+      .unwrap(),
+      [true, false],
+    );
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+  }
+
+  #[test]
+  fn public_wait_preserves_indices_and_drains_only_its_signal_pipe() {
+    let (mut wake, mut sender) = UnixStream::pair().unwrap();
+    wake.set_nonblocking(true).unwrap();
+    let events = Events {
+      read_fd: wake.as_raw_fd(),
+    };
+    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    sender.write_all(b"w").unwrap();
+    writer.write_all(b"e").unwrap();
+    assert_eq!(
+      events.wait_with(&[-1, reader.as_raw_fd()], Some(Duration::ZERO)),
+      [false, true],
+    );
+    assert_eq!(
+      wake.read(&mut [0]).unwrap_err().kind(),
+      std::io::ErrorKind::WouldBlock
+    );
+    let mut byte = [0];
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [b'e']);
+  }
+
+  #[test]
+  #[should_panic(expected = "too many descriptors to wait on")]
+  fn public_wait_rejects_more_than_its_documented_capacity() {
+    let (wake, _sender) = UnixStream::pair().unwrap();
+    let events = Events {
+      read_fd: wake.as_raw_fd(),
+    };
+    events.wait_with(&[-1; MAX_EXTRA + 1], Some(Duration::ZERO));
+  }
 }

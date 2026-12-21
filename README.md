@@ -1,68 +1,100 @@
 # Porthmeus
 
-Open your development server on any device in your tailnet. Porthmeus runs your dev command, discovers its loopback port, and prints a private Tailscale Serve HTTPS link. Your browser stays local; code, builds, and the server stay on the development machine.
+Porthmeus runs a development command, discovers its loopback HTTP server, and publishes a private Tailscale Serve HTTPS URL. The browser can run on another tailnet device; source, builds, and server stay on the development machine.
 
 ## Install
 
 ```sh
-curl -fsSL https://porthmeus.com/install | sh  # macOS, Linux (x64, arm64); rerun to update
+curl -fsSL https://porthmeus.com/install | sh
 ```
 
-- Installs `porthmeus` and `p` in `~/.local/bin`, no sudo, every download checked against the release's `SHA256SUMS`. Pin a release: `curl -fsSL https://porthmeus.com/install | sh -s -- 0.4.0`
-- One static Rust binary; no runtime dependencies.
-- Nix: `nix profile install github:gildrb/porthmeus` (try first: `nix run github:gildrb/porthmeus -- vp dev`)
-- Source: `cargo install --path .` (Rust 1.80+) or `nix build`
-- The flake exports `overlays.default`, `nixosModules.default`, `darwinModules.default`, `homeManagerModules.default`.
+- Linux and macOS, x64 and arm64. Installs `porthmeus` and its `p` alias in `~/.local/bin`, without sudo. Downloads are checked against the release's `SHA256SUMS`; rerunning updates. Pin with `curl -fsSL https://porthmeus.com/install | sh -s -- 0.6.0`.
+- One native Rust binary; no language runtime. Tailscale is required separately.
+- Nix: `nix profile install github:gildrb/porthmeus/porthmeus-v0.6.0`. Declarative configurations can pin that flake input and import its `nixosModules.default`, `darwinModules.default`, or `homeManagerModules.default`; `overlays.default` is also exported.
+- Source: `cargo install --path .` (Rust 1.80+) or `nix build`.
 
-## Use
+## Run a server
+
+Run from the project's directory:
 
 ```sh
-cd /path/to/project
-porthmeus vp dev  # any dev command; open the printed link (`p` is the short command)
+p vp dev
 ```
 
-- Every loopback port the dev server holds is published: the app first, then its helpers (a DevTools server, an MCP endpoint). Each prints a `Porthmeus URL:` line and its `Local target:` line; the HTTPS port is the local port number when Tailscale Serve has it free, otherwise the next free port
-- `porthmeus url [port]`: print the HTTPS URLs the running Porthmeus sessions published, only that local port's with `port`; exit 1 when none. An agent reuses a published URL instead of starting a second Porthmeus (`~/.agents/skills/porthmeus`)
-- `--target http://127.0.0.1:8080`: serve an explicit loopback URL instead of discovery
-- `--https 8443`: choose the HTTPS port of the app's route (default: its local port)
-- `--timeout 5m`: discovery and route-startup deadline (default: 30s)
-- `--idle-timeout 30m`: stop after this long without an authorized HTTP request to any bridge (default: 30 minutes; `0` disables). The idle clock starts when the route is ready, not during discovery or publication startup. The initial WebSocket upgrade counts as a request; WebSocket frames, pings, backend traffic, and rejected Host/Origin requests do not reset the clock. An abandoned HMR tab therefore cannot keep a server alive forever. Expiry prints an idle message, stops the owned command, removes this session's routes, and exits successfully
-- `--tailscale-cli path`: `tailscale` CLI for machines without a tailscaled local socket
-- `--ignore 4774,9229`: ports discovery never selects as the app, also read from `PORTHMEUS_IGNORE`. A plugin's helper server (an MCP endpoint, an inspector) answers `GET /` too and can bind before the app, so the app's port is the one the list leaves behind. Ignored ports are still published as their own URLs
-- Repeating the same command in the same canonical project directory reuses its URLs, without starting another server. While it is still starting or stopping, the second launch reports that state instead. Publication options and idle timeout stay those of the first launch. Target-only invocations (`--target` without a command) are deduplicated by directory, target, and requested HTTPS port; stopping one never stops the attached server
-- Discovery fails when several listeners answer with a ready (2xx/3xx) HTTP status; an inspector's 400 or an unready helper does not compete with a ready app. Use `--target` or `--ignore` when several ready servers belong to the same command
+This stays in the foreground with normal terminal input and signals. Open the printed HTTPS URL from an authorized tailnet device.
 
-## Dashboard
+For a session that survives terminal or SSH disconnects:
 
 ```sh
-porthmeus dashboard  # list every listening server your user owns
+p start --json vp dev
+p list --json
+p url 5173 --json
+p stop SESSION_ID --json
 ```
 
-Each row shows its Porthmeus URL, working directory, and command. `x` stops the row, `x` again offers a force-kill, `r` refreshes, `q` quits.
+`start` waits for route readiness and returns its URL and opaque `session_id`. Replace `SESSION_ID` with that identity, never a PID. Plain `p start ...` prints the app URL first; `p url [port]` keeps the plain URL lookup. Stop waits for owned process and route cleanup, then removes the managed log.
 
-## Security
+The same canonical directory and exact command argv reuse one session, including waiting for an in-progress startup. The first launch's publication options, idle timeout, and foreground/detached lifetime remain unchanged; reusing a foreground session does not detach it. Different directories or argv create separate sessions. A target-only attachment also distinguishes its target and requested HTTPS port, and never owns the external server.
 
-- Everything binds to 127.0.0.1. Only Tailscale exposes HTTPS: Serve, never Funnel, under your tailnet access rules.
-- Host must match the route authority. When present, Origin must match its exact HTTPS authority, including the port; a shared node hostname is not the same origin. Rejected requests get 403 and do not extend idle expiry.
-- Each invocation owns only its own Serve route; exit removes exactly it. `tailscale serve reset` is never run.
+## Select ports and bound startup
+
+| Option | Behavior |
+| --- | --- |
+| `--target http://127.0.0.1:8080` | Select an explicit loopback HTTP server; omit the command to attach without starting or owning it. |
+| `--https 9443` | Choose the app's HTTPS port. Otherwise use its local port or the next free port. |
+| `--ignore 4774,9229` | Exclude helper ports from app selection; also read from `PORTHMEUS_IGNORE`. |
+| `--timeout 30s` | Bound discovery, then publication, with a separate absolute budget per phase. Explicit targets skip discovery. Managed launch allows a bounded cleanup margin. |
+| `--idle-timeout 30m` | Stop after 30 minutes without an authorized HTTP request; `0` disables expiry when persistence is explicitly needed. |
+| `--tailscale-cli path` | Select the CLI fallback on machines without a tailscaled LocalAPI socket. |
+
+Discovery prefers one ready (2xx/3xx) HTTP listener. Several ready listeners require `--ignore` or `--target`; a sole HTTP listener returning another status remains a fallback when discovery expires. Explicit managed targets must answer HTTP/1.x before `start` succeeds; any status proves connectivity, not application health.
+
+LocalAPI publishes the discovered app and helper loopback listeners, app first. Ignored selection ports can still appear as helpers. Each route prints its HTTPS URL and local target. The CLI fallback publishes only the primary app route; JSON reports only routes actually published. Helper URLs must come from the returned routes, not an assumed port mapping.
+
+## Keep sessions bounded
+
+Idle expiry begins when publication is ready. Authorized HTTP requests reset the clock; rejected Host/Origin traffic, WebSocket frames and pings do not. An idle HMR connection alone cannot prevent expiry. Expiry stops the owned command, removes this session's routes, and exits successfully.
+
+Managed stdout/stderr logs retain at most 64 KiB per live session. `log_path` names the private live log; foreground sessions have no managed log. Logs and control endpoints are removed on termination, including supervisor death. Owned command groups and CLI Serve helpers have Unix guardians; cleanup is not dependent on a terminal remaining open or an escaped descendant closing inherited output.
+
+Commands that deliberately detach into another process group/session can escape group cleanup; development commands should not daemonize. Killing Porthmeus and its guardians together, machine failure, or uninterruptible kernel I/O cannot be repaired by an in-process guard. No unrelated or globally “stale” server is killed. Lifetime lock files remain to preserve inode-based exclusion, but consume no process or RAM after exit.
+
+## Use from an agent
+
+`p skill` prints the bundled, version-matched [agent instructions](skills/porthmeus/SKILL.md); `p --help` lists commands and examples. No provider SDK is needed.
+
+JSON commands emit one stdout object with `schema_version: 1`; progress and child output stay in the managed log. Session records contain `session_id`, canonical `cwd`, exact `command` argv, `primary_route`, `helper_routes`, and nullable `log_path`. Routes contain `local_port` and `url`; an unpublished primary route is null. `list` and JSON `url` return a `sessions` array, including an empty successful result. Plain `url` exits 1 when no URL exists. `start` returns `reused` and one `session`; `stop` returns the stopped identity.
+
+Errors contain `error.code`, `error.message`, and the captured log tail in `error.logs`. Exit codes: 0 success, 1 operational/startup failure, 2 invalid usage, 3 missing or stale session, 4 deadline exceeded. Read the failure before retrying; do not launch another server blindly.
+
+Pre-management sessions still support plain `p url`. They cannot provide trustworthy exact argv or a control identity: machine `start` reports `legacy_session` with the existing URL and restart guidance rather than inventing ownership. Restart the original session normally to migrate.
+
+## Connect browser APIs and HMR
+
+Browser `localhost` means the viewing device, not the development machine. Prefer relative, same-origin API and WebSocket URLs; proxy a backend or DevTools endpoint through the app when needed. Keep development ports stable across restarts rather than allowing a tool to silently move to the next port. Do not disable Host, Origin, CORS, TLS, or authentication checks to make remote access work.
+
+## Inspect listening servers
+
+```sh
+p dashboard
+```
+
+The dashboard lists listening servers owned by the current user, with URL, directory, and command. `x` stops the selected row, a second `x` offers force-kill, `r` refreshes, and `q` quits. Machine control uses `list` and precise session identities instead.
+
+## Security and setup
+
+- Tailscale must be signed in on both devices, with MagicDNS, HTTPS certificates, and tailnet access rules for the port. Linux normally needs operator access for the running account.
+- Porthmeus bridges bind to loopback; development commands must bind their own listeners to loopback too. Serve exposes HTTPS privately under tailnet access rules, never Funnel.
+- Host must match the route authority. When present, Origin must match its exact HTTPS authority, including the port; a shared node hostname is not the same origin. Rejected requests get 403 and do not extend idle expiry. Request headers are limited to 32 KiB, including the terminator, without counting buffered body bytes.
+- Each session removes only its own routes; `tailscale serve reset` is never run. Tailscale 1.106 and later requires root to submit the whole Serve config while it contains a filesystem-path or Unix-socket route, even another service's. Porthmeus leaves those routes unchanged and reports the permission failure; `--operator` does not grant this root-only permission. Inspect `tailscale serve status --json` and ask the owning service's administrator to expose it over loopback TCP or provide privileged publication. Porthmeus never removes unrelated routes or elevates privileges automatically.
 - Certificate names are public in Certificate Transparency logs; the site is not.
 
-## Setup
+## Check changes
 
-- Tailscale signed in on both devices, with MagicDNS, HTTPS certificates, and access rules for the port.
-- Linux, once: `sudo tailscale set --operator="$USER"`
-
-## Limitations
-
-- Not a daemon: keep a persistent terminal to survive an SSH disconnect. A small Unix guardian watches a private control socket and terminates each owned command group on parent exit, including a hard kill, with a bounded graceful interval before force-kill. CLI Serve processes are guarded too; LocalAPI routes disappear when their connection closes
-- Commands that deliberately detach into a different process group/session can escape group cleanup; do not daemonize a development command. Killing both Porthmeus and its guardians, machine failure, or a process stuck in uninterruptible kernel I/O cannot be repaired by an in-process lifecycle guard. No unrelated or globally “stale” server is killed
-- Session lock files remain on disk so concurrent launches always lock the same inode; they hold no running process or RAM after the session ends. Pre-upgrade sessions with a published registry record are reused where their command and working directory can be identified, but gain idle expiry and guardians only after a normal restart
-- On Unix-socket builds, Tailscale 1.106 checks the whole Serve config for filesystem-path and Unix-socket routes, even another service's. Submitting that config requires root; `--operator` alone does not grant this permission. Porthmeus fails without changing existing routes. Inspect `tailscale serve status --json` and ask the owning service's administrator to expose it over loopback TCP instead, or arrange publication with the required root privilege. Porthmeus never removes another service's routes or elevates privileges automatically.
-
-## Code style
-
-Rust uses two spaces and a strict 100-character line limit, including comments and strings.
-Check before submitting: `cargo fmt --check && sh scripts/check-style.sh`.
+Rust uses two spaces and a hard 100-character source limit, including comments and literals.
+Run `cargo fmt --check`, `sh scripts/check-style.sh`, and
+`cargo clippy --all-targets --locked -- -D warnings`; exercise the affected tests.
+The same checks gate CI and release preparation.
 
 ## References
 

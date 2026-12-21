@@ -2,13 +2,15 @@
 //! the foreground Serve session itself instead of keeping a `tailscale serve`
 //! process (a ~28 MB Go runtime) alive for the whole run.
 
+use crate::signal::Events;
+use crate::socket::{Cancellation, Error as SocketError, Operation};
 use serde::Deserialize;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where tailscaled listens: Linux distributions, then the open-source
 /// macOS daemon. The macOS GUI app has no socket; Porthmeus uses its CLI.
@@ -17,7 +19,6 @@ const SOCKETS: [&str; 3] = [
   "/var/run/tailscale/tailscaled.sock",
   "/var/run/tailscaled.socket",
 ];
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const SET_ATTEMPTS: u64 = 4;
 /// NotifyInitialState: the first notification carries this watch session's
@@ -48,6 +49,67 @@ struct Notify {
   session_id: String,
 }
 
+#[derive(Debug)]
+pub enum PublishError {
+  TimedOut,
+  Interrupted(i32),
+  Failed(String),
+}
+
+impl From<String> for PublishError {
+  fn from(error: String) -> Self {
+    Self::Failed(error)
+  }
+}
+
+impl std::fmt::Display for PublishError {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::TimedOut => formatter.write_str("Tailscale Serve operation timed out"),
+      Self::Interrupted(signal) => {
+        write!(
+          formatter,
+          "Tailscale Serve operation interrupted by signal {signal}"
+        )
+      }
+      Self::Failed(error) => formatter.write_str(error),
+    }
+  }
+}
+
+impl std::error::Error for PublishError {}
+
+impl From<SocketError> for PublishError {
+  fn from(error: SocketError) -> Self {
+    match error {
+      SocketError::TimedOut => Self::TimedOut,
+      SocketError::Interrupted(signal) => Self::Interrupted(signal),
+      SocketError::Io(error) => Self::Failed(error.to_string()),
+    }
+  }
+}
+
+impl PublishError {
+  fn context(self, action: impl std::fmt::Display) -> Self {
+    match self {
+      Self::Failed(error) => Self::Failed(format!("{action}: {error}")),
+      other => other,
+    }
+  }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Startup<'a> {
+  deadline: Option<Instant>,
+  cancellation: Cancellation<'a>,
+}
+
+impl<'a> Startup<'a> {
+  fn operation(self) -> Operation<'a> {
+    Operation::new(self.deadline, self.cancellation)
+  }
+}
+
 impl LocalApi {
   pub fn discover() -> Option<Self> {
     SOCKETS.iter().find_map(|path| {
@@ -61,18 +123,32 @@ impl LocalApi {
   }
 
   pub fn status(&self) -> Result<String, String> {
-    let response = self.exchange("GET", "/localapi/v0/status?peers=false", None, None)?;
+    let response = self
+      .exchange(
+        "GET",
+        "/localapi/v0/status?peers=false",
+        None,
+        None,
+        Startup::default(),
+      )
+      .map_err(|error| error.to_string())?;
     expect_ok(&response, "status")?;
     String::from_utf8(response.body).map_err(|error| format!("parse status: {error}"))
   }
 
   /// The Serve config JSON and its ETag.
   pub fn serve_config(&self) -> Result<(String, String), String> {
-    let response = self.exchange("GET", "/localapi/v0/serve-config", None, None)?;
+    self
+      .serve_config_with(Startup::default())
+      .map_err(|error| error.to_string())
+  }
+
+  fn serve_config_with(&self, startup: Startup<'_>) -> Result<(String, String), PublishError> {
+    let response = self.exchange("GET", "/localapi/v0/serve-config", None, None, startup)?;
     expect_ok(&response, "Serve config")?;
-    let etag = response
-      .etag
-      .ok_or("read Serve config: tailscaled sent no ETag")?;
+    let etag = response.etag.ok_or_else(|| {
+      PublishError::Failed("read Serve config: tailscaled sent no ETag".to_string())
+    })?;
     let body =
       String::from_utf8(response.body).map_err(|error| format!("parse Serve config: {error}"))?;
     Ok((body, etag))
@@ -81,16 +157,44 @@ impl LocalApi {
   /// Opens a watch session and adds every route in `routes` as its
   /// foreground routes, retrying when another client changed the config.
   pub fn open_route(&self, routes: &[PublishedRoute]) -> Result<Session, String> {
-    let (stream, session_id) = self.watch()?;
+    self
+      .open_route_with(routes, Startup::default())
+      .map_err(|error| error.to_string())
+  }
+
+  /// Publishes within an absolute startup deadline, observing termination
+  /// signals without consuming them. Every request is also capped at five
+  /// seconds. Failure closes the foreground watch, including a late success.
+  pub fn open_route_until(
+    &self,
+    routes: &[PublishedRoute],
+    deadline: Instant,
+    events: &Events,
+  ) -> Result<Session, PublishError> {
+    self.open_route_with(
+      routes,
+      Startup {
+        deadline: Some(deadline),
+        cancellation: Cancellation::Signals(events),
+      },
+    )
+  }
+
+  fn open_route_with(
+    &self,
+    routes: &[PublishedRoute],
+    startup: Startup<'_>,
+  ) -> Result<Session, PublishError> {
+    let (stream, session_id) = self.watch(startup)?;
     for attempt in 1..=SET_ATTEMPTS {
-      let (config, etag) = self.serve_config()?;
+      let (config, etag) = self.serve_config_with(startup)?;
       let configured = crate::tailscale::parse_serve_config(&config)?;
       for route in routes {
         if configured.uses_port(route.https_port) {
-          return Err(format!(
+          return Err(PublishError::Failed(format!(
             "HTTPS port {} is already configured in Tailscale Serve; choose another with --https",
             route.https_port
-          ));
+          )));
         }
       }
       let body = with_foreground_routes(&config, &session_id, routes)?;
@@ -99,37 +203,37 @@ impl LocalApi {
         "/localapi/v0/serve-config",
         Some(&etag),
         Some(body.as_bytes()),
+        startup,
       )?;
       match response.status {
         200 => {
-          stream
-            .set_nonblocking(true)
-            .map_err(|error| format!("configure Serve session: {error}"))?;
+          if let Some(deadline) = startup.deadline {
+            Operation::new(Some(deadline), startup.cancellation).check()?;
+          }
           return Ok(Session { stream });
         }
         // Another client changed the config between read and write.
         412 if attempt < SET_ATTEMPTS => {
-          std::thread::sleep(Duration::from_millis(100 * attempt));
+          startup
+            .operation()
+            .pause(Duration::from_millis(100 * attempt))?;
         }
-        _ => return Err(serve_failure(&response)),
+        _ => return Err(PublishError::Failed(serve_failure(&response))),
       }
     }
 
-    Err("set Serve config: the config kept changing; try again".to_string())
+    Err(PublishError::Failed(
+      "set Serve config: the config kept changing; try again".to_string(),
+    ))
   }
 
-  fn connect(&self) -> Result<UnixStream, String> {
-    let stream = UnixStream::connect(&self.socket).map_err(|error| {
-      format!(
-        "connect to tailscaled at {}: {error}",
+  fn connect(&self, operation: &Operation<'_>) -> Result<UnixStream, PublishError> {
+    operation.connect(&self.socket).map_err(|error| {
+      PublishError::from(error).context(format_args!(
+        "connect to tailscaled at {}",
         self.socket.display()
-      )
-    })?;
-    stream
-      .set_read_timeout(Some(REQUEST_TIMEOUT))
-      .and_then(|()| stream.set_write_timeout(Some(REQUEST_TIMEOUT)))
-      .map_err(|error| format!("configure tailscaled socket: {error}"))?;
-    Ok(stream)
+      ))
+    })
   }
 
   fn exchange(
@@ -138,8 +242,10 @@ impl LocalApi {
     path: &str,
     if_match: Option<&str>,
     body: Option<&[u8]>,
-  ) -> Result<Response, String> {
-    let mut stream = self.connect()?;
+    startup: Startup<'_>,
+  ) -> Result<Response, PublishError> {
+    let operation = startup.operation();
+    let mut stream = self.connect(&operation)?;
     let mut request = Vec::with_capacity(256 + body.map_or(0, <[u8]>::len));
     write!(
       request,
@@ -158,60 +264,64 @@ impl LocalApi {
       .map(|()| request.extend_from_slice(body)),
       None => request.write_all(b"\r\n"),
     })
-    .map_err(|error| error.to_string())?;
-    stream
-      .write_all(&request)
-      .map_err(|error| format!("{method} {path}: {error}"))?;
+    .map_err(|error| PublishError::Failed(error.to_string()))?;
+    operation
+      .write_all(&mut stream, &request)
+      .map_err(|error| PublishError::from(error).context(format_args!("{method} {path}")))?;
     drop(request);
-    let mut raw = Vec::new();
-    stream
-      .take(MAX_RESPONSE_BYTES as u64 + 1)
-      .read_to_end(&mut raw)
-      .map_err(|error| format!("{method} {path}: {error}"))?;
-    if raw.len() > MAX_RESPONSE_BYTES {
-      return Err(format!("{method} {path}: response too large"));
-    }
-    parse_response(raw).map_err(|error| format!("{method} {path}: {error}"))
+    let raw = operation
+      .read_to_end(&mut stream, MAX_RESPONSE_BYTES)
+      .map_err(|error| PublishError::from(error).context(format_args!("{method} {path}")))?;
+    let response = parse_response(raw)
+      .map_err(|error| PublishError::Failed(format!("{method} {path}: {error}")))?;
+    operation.check()?;
+    Ok(response)
   }
 
   /// Starts an IPN bus watch and returns the stream plus its session ID.
-  fn watch(&self) -> Result<(UnixStream, String), String> {
-    let mut stream = self.connect()?;
+  fn watch(&self, startup: Startup<'_>) -> Result<(UnixStream, String), PublishError> {
+    let operation = startup.operation();
+    let mut stream = self.connect(&operation)?;
     // Connection: close makes an error answer end the stream; a 200
     // watch stays open for as long as the session lives.
-    write!(
-      stream,
+    let request = format!(
       "GET /localapi/v0/watch-ipn-bus?mask={WATCH_MASK} HTTP/1.1\r\n\
        Host: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
-    )
-    .map_err(|error| format!("watch tailscaled: {error}"))?;
+    );
+    operation
+      .write_all(&mut stream, request.as_bytes())
+      .map_err(|error| PublishError::from(error).context("watch tailscaled"))?;
     let mut raw = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let first_line = loop {
       if let Some(line) = first_notify(&raw)? {
         break line;
       }
-      if raw.len() > MAX_RESPONSE_BYTES {
-        return Err("watch tailscaled: response too large".to_string());
+      let read = operation
+        .read(&mut stream, &mut chunk)
+        .map_err(|error| PublishError::from(error).context("watch tailscaled"))?;
+      if read == 0 {
+        let response = parse_response(raw)?;
+        return Err(PublishError::Failed(describe_failure(
+          &response,
+          "watch tailscaled",
+        )));
       }
-      match stream.read(&mut chunk) {
-        Ok(0) => {
-          let response = parse_response(raw)?;
-          return Err(describe_failure(&response, "watch tailscaled"));
-        }
-        Ok(read) => raw.extend_from_slice(&chunk[..read]),
-        Err(error) if error.kind() == ErrorKind::Interrupted => {}
-        Err(error) => return Err(format!("watch tailscaled: {error}")),
+      if raw.len() + read > MAX_RESPONSE_BYTES {
+        return Err(PublishError::Failed(
+          "watch tailscaled: response too large".to_string(),
+        ));
       }
+      raw.extend_from_slice(&chunk[..read]);
     };
     let notify: Notify = serde_json::from_slice(&first_line)
       .map_err(|error| format!("parse tailscaled notification: {error}"))?;
     if notify.session_id.is_empty() {
-      return Err("tailscaled sent no Serve session ID".to_string());
+      return Err(PublishError::Failed(
+        "tailscaled sent no Serve session ID".to_string(),
+      ));
     }
-    stream
-      .set_read_timeout(None)
-      .map_err(|error| format!("configure Serve session: {error}"))?;
+    operation.check()?;
     Ok((stream, notify.session_id))
   }
 }
@@ -448,11 +558,11 @@ fn first_notify(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
 mod tests {
   use super::*;
   use std::collections::HashMap;
-  use std::io::{BufRead, BufReader};
   use std::os::unix::fs::DirBuilderExt;
   use std::os::unix::net::UnixListener;
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::mpsc::{self, Receiver};
+  use std::sync::LazyLock;
   use std::sync::{Arc, Barrier, Mutex};
   use std::thread::{self, JoinHandle};
 
@@ -491,6 +601,20 @@ mod tests {
     ConflictOnce,
   }
 
+  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+  enum Stage {
+    Watch,
+    Get,
+    Post,
+  }
+
+  #[derive(Clone, Copy)]
+  enum Replies {
+    Normal,
+    Hold(Stage),
+    Drip(Stage),
+  }
+
   struct State {
     config: Vec<u8>,
     version: u64,
@@ -502,6 +626,7 @@ mod tests {
     api: LocalApi,
     state: Arc<Mutex<State>>,
     closed: Receiver<()>,
+    arrived: Receiver<Stage>,
     server: Option<JoinHandle<()>>,
     directory: PathBuf,
   }
@@ -514,21 +639,26 @@ mod tests {
   }
 
   fn read_request(stream: &mut UnixStream) -> Request {
-    stream.set_read_timeout(Some(LIMIT)).expect("read timeout");
     stream
-      .set_write_timeout(Some(LIMIT))
-      .expect("write timeout");
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("request line");
+      .set_nonblocking(true)
+      .expect("nonblocking fixture socket");
+    let operation = Operation::new(Some(Instant::now() + LIMIT), Cancellation::None);
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+      assert!(head.len() < MAX_RESPONSE_BYTES, "request head too large");
+      assert_eq!(operation.read(stream, &mut byte).expect("request head"), 1);
+      head.push(byte[0]);
+    }
+    let head = std::str::from_utf8(&head).expect("request head UTF-8");
+    let mut lines = head.lines();
+    let line = lines.next().expect("request line");
     let mut words = line.split_ascii_whitespace();
     let method = words.next().expect("method").to_string();
     let path = words.next().expect("path").to_string();
     let mut headers = HashMap::new();
-    loop {
-      line.clear();
-      assert_ne!(reader.read_line(&mut line).expect("header"), 0);
-      if line == "\r\n" {
+    for line in lines {
+      if line.is_empty() {
         break;
       }
       let (name, value) = line.split_once(':').expect("header field");
@@ -538,8 +668,16 @@ mod tests {
       .get("content-length")
       .map(|value| value.parse::<usize>().expect("content length"))
       .unwrap_or(0);
+    assert!(length <= MAX_RESPONSE_BYTES, "request body too large");
     let mut body = vec![0; length];
-    reader.read_exact(&mut body).expect("request body");
+    let mut received = 0;
+    while received < body.len() {
+      let read = operation
+        .read(stream, &mut body[received..])
+        .expect("request body");
+      assert_ne!(read, 0, "request body ended early");
+      received += read;
+    }
     Request {
       method,
       path,
@@ -548,15 +686,58 @@ mod tests {
     }
   }
 
-  fn respond(stream: &mut UnixStream, status: u16, etag: u64, body: &[u8]) {
-    write!(
-      stream,
+  fn respond(
+    stream: &mut UnixStream,
+    status: u16,
+    etag: u64,
+    body: &[u8],
+    replies: Replies,
+    stage: Stage,
+  ) {
+    let operation = Operation::new(Some(Instant::now() + LIMIT), Cancellation::None);
+    if matches!(replies, Replies::Hold(held) if held == stage) {
+      wait_for_close(stream);
+      return;
+    }
+    let head = format!(
       "HTTP/1.1 {status} Fixture\r\nETag: \"{etag}\"\r\n\
        Content-Length: {}\r\nConnection: close\r\n\r\n",
       body.len()
-    )
-    .expect("response head");
-    stream.write_all(body).expect("response body");
+    );
+    let mut remaining = head.as_bytes();
+    if matches!(replies, Replies::Drip(dripped) if dripped == stage) {
+      for byte in &head.as_bytes()[..20] {
+        if operation.write_all(stream, &[*byte]).is_err() {
+          return;
+        }
+        if operation
+          .wait(
+            stream.as_raw_fd(),
+            libc::POLLIN,
+            Instant::now() + Duration::from_millis(80),
+          )
+          .expect("drip cadence")
+        {
+          let mut input = [0];
+          assert_eq!(
+            operation.read(stream, &mut input).expect("client closes"),
+            0
+          );
+          return;
+        }
+      }
+      remaining = &head.as_bytes()[20..];
+    }
+    operation
+      .write_all(stream, remaining)
+      .expect("response head");
+    operation.write_all(stream, body).expect("response body");
+  }
+
+  fn wait_for_close(stream: &mut UnixStream) {
+    let mut byte = [0];
+    let operation = Operation::new(Some(Instant::now() + LIMIT), Cancellation::None);
+    assert_eq!(operation.read(stream, &mut byte).expect("client closes"), 0);
   }
 
   fn concurrent_route() -> serde_json::Value {
@@ -568,6 +749,10 @@ mod tests {
 
   impl FakeApi {
     fn new(writes: Writes) -> Self {
+      Self::with_replies(writes, Replies::Normal)
+    }
+
+    fn with_replies(writes: Writes, replies: Replies) -> Self {
       let directory = std::env::temp_dir().join(format!(
         "pm-api-{}-{}",
         std::process::id(),
@@ -587,6 +772,7 @@ mod tests {
       }));
       let shared = Arc::clone(&state);
       let (closed_tx, closed) = mpsc::channel();
+      let (arrived_tx, arrived) = mpsc::channel();
       let server = thread::spawn(move || {
         let mut watches = Vec::new();
         let mut next_session = 0;
@@ -599,18 +785,24 @@ mod tests {
           assert_eq!(request.headers["host"], "local-tailscaled.sock");
           match (request.method.as_str(), request.path.as_str()) {
             ("GET", path) if path.starts_with("/localapi/v0/watch-ipn-bus?") => {
+              let _ = arrived_tx.send(Stage::Watch);
+              if matches!(replies, Replies::Hold(Stage::Watch)) {
+                wait_for_close(&mut stream);
+                let _ = closed_tx.send(());
+                continue;
+              }
               next_session += 1;
               let session = format!("fixture-{next_session}");
-              writeln!(
-                stream,
-                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{{\"SessionID\":\"{session}\"}}"
-              )
-              .expect("initial notification");
+              let initial = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{{\"SessionID\":\"{session}\"}}\n"
+              );
+              Operation::new(Some(Instant::now() + LIMIT), Cancellation::None)
+                .write_all(&mut stream, initial.as_bytes())
+                .expect("initial notification");
               let shared = Arc::clone(&shared);
               let closed_tx = closed_tx.clone();
               watches.push(thread::spawn(move || {
-                let mut byte = [0];
-                assert_eq!(stream.read(&mut byte).expect("watch closes"), 0);
+                wait_for_close(&mut stream);
                 let mut state = shared.lock().expect("fixture state");
                 let mut config: serde_json::Value =
                   serde_json::from_slice(&state.config).expect("Serve JSON");
@@ -626,8 +818,12 @@ mod tests {
               }));
             }
             ("GET", "/localapi/v0/serve-config") => {
-              let state = shared.lock().expect("fixture state");
-              respond(&mut stream, 200, state.version, &state.config);
+              let (version, config) = {
+                let state = shared.lock().expect("fixture state");
+                (state.version, state.config.clone())
+              };
+              let _ = arrived_tx.send(Stage::Get);
+              respond(&mut stream, 200, version, &config, replies, Stage::Get);
             }
             ("POST", "/localapi/v0/serve-config") => {
               let mut state = shared.lock().expect("fixture state");
@@ -662,7 +858,10 @@ mod tests {
                 200 => b"",
                 _ => panic!("unexpected fixture status"),
               };
-              respond(&mut stream, status, state.version, body);
+              let version = state.version;
+              drop(state);
+              let _ = arrived_tx.send(Stage::Post);
+              respond(&mut stream, status, version, body, replies, Stage::Post);
             }
             _ => panic!("unexpected LocalAPI request"),
           }
@@ -675,6 +874,7 @@ mod tests {
         api: LocalApi { socket },
         state,
         closed,
+        arrived,
         server: Some(server),
         directory,
       }
@@ -682,6 +882,14 @@ mod tests {
 
     fn config(&self) -> serde_json::Value {
       serde_json::from_slice(&self.state.lock().expect("fixture state").config).expect("Serve JSON")
+    }
+
+    fn wait_for(&self, expected: Stage) {
+      loop {
+        if self.arrived.recv_timeout(LIMIT).expect("request arrival") == expected {
+          return;
+        }
+      }
     }
 
     fn closed(&self, count: usize) {
@@ -693,8 +901,9 @@ mod tests {
 
   impl Drop for FakeApi {
     fn drop(&mut self) {
-      if let Ok(mut stream) = UnixStream::connect(&self.api.socket) {
-        let _ = stream.write_all(b"STOP / HTTP/1.1\r\n\r\n");
+      let operation = Operation::new(None, Cancellation::None);
+      if let Ok(mut stream) = operation.connect(&self.api.socket) {
+        let _ = operation.write_all(&mut stream, b"STOP / HTTP/1.1\r\n\r\n");
       }
       let result = self.server.take().expect("fixture server").join();
       let _ = std::fs::remove_dir_all(&self.directory);
@@ -714,6 +923,172 @@ mod tests {
 
   fn root_routes() -> serde_json::Value {
     serde_json::from_str(ROOT_ROUTES).expect("fixture JSON")
+  }
+
+  static EVENTS: LazyLock<Events> = LazyLock::new(|| Events::install(&[]).expect("signal events"));
+
+  #[test]
+  fn startup_deadline_bounds_held_watch_get_and_post_and_closes_session() {
+    for stage in [Stage::Watch, Stage::Get, Stage::Post] {
+      let fake = FakeApi::with_replies(Writes::Accept, Replies::Hold(stage));
+      let started = Instant::now();
+      let result = fake.api.open_route_until(
+        &[route(8443)],
+        started + Duration::from_millis(200),
+        &EVENTS,
+      );
+      assert!(matches!(result, Err(PublishError::TimedOut)));
+      assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{stage:?} ignored the startup deadline"
+      );
+      fake.wait_for(stage);
+      fake.closed(1);
+      assert_eq!(
+        fake.config(),
+        root_routes(),
+        "timeout retains every other owner"
+      );
+      let state = fake.state.lock().expect("fixture state");
+      if stage != Stage::Post {
+        assert_eq!(state.config, ROOT_ROUTES.as_bytes(), "no config write");
+        assert_eq!(state.version, 1, "read-only failure leaves ETag unchanged");
+        assert!(state.submitted.is_empty());
+      } else {
+        assert_eq!(state.submitted.len(), 1, "no destructive timeout retry");
+      }
+    }
+  }
+
+  #[test]
+  fn drip_response_cannot_extend_deadline_or_publish_a_late_success() {
+    for stage in [Stage::Get, Stage::Post] {
+      let fake = FakeApi::with_replies(Writes::Accept, Replies::Drip(stage));
+      let started = Instant::now();
+      let result = fake.api.open_route_until(
+        &[route(8443)],
+        started + Duration::from_millis(200),
+        &EVENTS,
+      );
+      assert!(matches!(result, Err(PublishError::TimedOut)));
+      assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "partial response reads must not restart the deadline"
+      );
+      fake.wait_for(stage);
+      fake.closed(1);
+      assert_eq!(
+        fake.config(),
+        root_routes(),
+        "late publication is cleaned up"
+      );
+    }
+  }
+
+  #[test]
+  fn etag_retry_wait_uses_the_original_startup_deadline() {
+    let fake = FakeApi::new(Writes::ConflictOnce);
+    let result = fake.api.open_route_until(
+      &[route(8443)],
+      Instant::now() + Duration::from_millis(50),
+      &EVENTS,
+    );
+    assert!(matches!(result, Err(PublishError::TimedOut)));
+    fake.closed(1);
+    let mut expected = root_routes();
+    expected["Foreground"]["concurrent-owner"] = concurrent_route();
+    assert_eq!(fake.config(), expected, "conflicting writer is preserved");
+    assert_eq!(
+      fake.state.lock().expect("fixture state").submitted.len(),
+      1,
+      "deadline expiry never starts another POST"
+    );
+  }
+
+  #[test]
+  fn cancelled_publication_leaves_signal_for_runner() {
+    const CHILD: &str = "PORTHMEUS_LOCALAPI_SIGNAL_FIXTURE";
+    if std::env::var_os(CHILD).is_none() {
+      let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+          "--exact",
+          "localapi::tests::cancelled_publication_leaves_signal_for_runner",
+          "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .expect("isolated signal fixture");
+      assert!(
+        output.status.success(),
+        "signal fixture failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+      );
+      return;
+    }
+    let events = &*EVENTS;
+    for stage in [Stage::Watch, Stage::Get, Stage::Post] {
+      let fake = FakeApi::with_replies(Writes::Accept, Replies::Hold(stage));
+      let api = &fake.api;
+      let result = thread::scope(|scope| {
+        let publication = scope.spawn(move || {
+          api.open_route_until(
+            &[route(8443)],
+            Instant::now() + Duration::from_secs(2),
+            events,
+          )
+        });
+        fake.wait_for(stage);
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+        publication.join().expect("publisher")
+      });
+      assert!(matches!(
+        result,
+        Err(PublishError::Interrupted(libc::SIGTERM))
+      ));
+      assert_eq!(events.peek_signal(), Some(libc::SIGTERM));
+      assert_eq!(events.take_signal(), Some(libc::SIGTERM));
+      fake.closed(1);
+      assert_eq!(
+        fake.config(),
+        root_routes(),
+        "cancellation retains other owners"
+      );
+    }
+  }
+
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn full_unix_backlog_does_not_block_past_startup_deadline() {
+    let fake = FakeApi::new(Writes::Accept);
+    let path = fake.directory.join("full.sock");
+    let listener = UnixListener::bind(&path).expect("backlogged listener");
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _queued = UnixStream::connect(&path).expect("fill the backlog");
+    let api = LocalApi { socket: path };
+    let started = Instant::now();
+    let result = api.open_route_until(
+      &[route(8443)],
+      started + Duration::from_millis(100),
+      &EVENTS,
+    );
+    assert!(matches!(result, Err(PublishError::TimedOut)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+  }
+
+  #[test]
+  fn blocked_write_observes_one_absolute_operation_deadline() {
+    let (mut writer, _held_reader) = UnixStream::pair().expect("socket pair");
+    writer.set_nonblocking(true).expect("nonblocking writer");
+    let operation = Operation::new(
+      Some(Instant::now() + Duration::from_millis(100)),
+      Cancellation::Signals(&EVENTS),
+    );
+    let body = vec![0; 1024 * 1024];
+    assert!(matches!(
+      operation.write_all(&mut writer, &body),
+      Err(SocketError::TimedOut)
+    ));
   }
 
   #[test]
