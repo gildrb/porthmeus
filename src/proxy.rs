@@ -311,7 +311,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
     }
 }
 
-fn read_request_head(stream: &mut TcpStream) -> Result<RequestHead, HeadError> {
+fn read_request_head(stream: &mut impl Read) -> Result<RequestHead, HeadError> {
     let mut bytes = Vec::with_capacity(HEAD_CHUNK);
     let mut chunk = [0u8; HEAD_CHUNK];
     loop {
@@ -323,11 +323,12 @@ fn read_request_head(stream: &mut TcpStream) -> Result<RequestHead, HeadError> {
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return Err(HeadError::Invalid),
         }
-        if let Some(end) = find_header_end(&bytes[searched..]) {
-            return RequestHead::parse(bytes, searched + end + 4);
-        }
-        if bytes.len() > MAX_HEADER_BYTES {
+        let body_start = find_header_end(&bytes[searched..]).map(|end| searched + end + 4);
+        if body_start.unwrap_or(bytes.len()) > MAX_HEADER_BYTES {
             return Err(HeadError::TooLarge);
+        }
+        if let Some(body_start) = body_start {
+            return RequestHead::parse(bytes, body_start);
         }
     }
 }
@@ -749,6 +750,48 @@ mod tests {
             "",
         ] {
             assert!(!origin_matches(origin, AUTHORITY), "{origin}");
+        }
+    }
+
+    #[test]
+    fn fragmented_headers_preserve_fields_and_body_at_every_split() {
+        let request =
+            b"POST /api HTTP/1.1\r\nHost: server.tail1234.ts.net:9119\r\nContent-Length: 4\r\n\r\nbody";
+        for split in 0..=request.len() {
+            let mut stream = (&request[..split]).chain(&request[split..]);
+            let head = read_request_head(&mut stream)
+                .unwrap_or_else(|_| panic!("valid request split at {split}"));
+            assert_eq!(head.method(), b"POST");
+            assert_eq!(head.target(), b"/api");
+            assert_eq!(head.header("Host"), Some(AUTHORITY.as_bytes()));
+            assert_eq!(head.content_length, Some(4));
+            let mut body = head.buffered_body().to_vec();
+            stream
+                .read_to_end(&mut body)
+                .expect("remaining request body");
+            assert_eq!(body, b"body", "request split at {split}");
+        }
+    }
+
+    #[test]
+    fn header_limit_applies_to_the_delimiter_not_buffered_body() {
+        for size in [MAX_HEADER_BYTES, MAX_HEADER_BYTES + 1] {
+            let mut request = b"POST /api HTTP/1.1\r\nContent-Length: 4\r\nX-Padding: ".to_vec();
+            request.resize(size - 4, b'a');
+            request.extend_from_slice(b"\r\n\r\nbody");
+            let mut stream = request.as_slice();
+            let result = read_request_head(&mut stream);
+            if size > MAX_HEADER_BYTES {
+                assert!(matches!(result, Err(HeadError::TooLarge)));
+            } else {
+                let head = result.unwrap_or_else(|_| panic!("header at the size limit"));
+                assert_eq!(head.body_start, size);
+                let mut body = head.buffered_body().to_vec();
+                stream
+                    .read_to_end(&mut body)
+                    .expect("remaining request body");
+                assert_eq!(body, b"body");
+            }
         }
     }
 
