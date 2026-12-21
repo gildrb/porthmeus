@@ -83,6 +83,8 @@ The dashboard lists listening servers owned by the current user, with URL, direc
 
 ## Security and setup
 
+macOS automatic discovery requires `ps` and `lsof`; the Nix package supplies both.
+
 - Tailscale must be signed in on both devices, with MagicDNS, HTTPS certificates, and tailnet access rules for the port. Linux normally needs operator access for the running account.
 - Porthmeus bridges bind to loopback; development commands must bind their own listeners to loopback too. Serve exposes HTTPS privately under tailnet access rules, never Funnel.
 - Host must match the route authority. When present, Origin must match its exact HTTPS authority, including the port; a shared node hostname is not the same origin. Rejected requests get 403 and do not extend idle expiry. Request headers are limited to 32 KiB, including the terminator, without counting buffered body bytes.

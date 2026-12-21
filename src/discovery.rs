@@ -192,26 +192,26 @@ fn shallowest(owned: &[OwnedProcess], listeners: Vec<LoopbackListener>) -> Vec<S
     .collect()
 }
 
-pub fn required_tools_missing() -> Option<&'static str> {
-  tool_missing("ps")
-}
-
 #[cfg(not(target_os = "linux"))]
-fn tool_missing(name: &str) -> Option<&'static str> {
-  for directory in std::env::split_paths(&std::env::var("PATH").unwrap_or_default()) {
-    let candidate = directory.join(name);
-    if let Ok(metadata) = std::fs::metadata(&candidate) {
-      if metadata.is_file() {
-        return None;
-      }
-    }
-  }
-  Some("lsof")
+pub fn required_tools_missing() -> Option<&'static str> {
+  required_tools_missing_from(&std::env::var_os("PATH").unwrap_or_default())
 }
 
 #[cfg(target_os = "linux")]
-fn tool_missing(_name: &str) -> Option<&'static str> {
+pub fn required_tools_missing() -> Option<&'static str> {
   None
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn required_tools_missing_from(path: &std::ffi::OsStr) -> Option<&'static str> {
+  use std::os::unix::fs::PermissionsExt;
+
+  ["ps", "lsof"].into_iter().find(|tool| {
+    !std::env::split_paths(path).any(|directory| {
+      std::fs::metadata(directory.join(tool))
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    })
+  })
 }
 
 fn probe_listeners(addresses: Vec<String>) -> Vec<Probe> {
@@ -316,6 +316,63 @@ mod fallback_scan;
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+  struct ToolDirectory(std::path::PathBuf);
+
+  impl ToolDirectory {
+    fn new(label: &str) -> Self {
+      let directory =
+        std::env::temp_dir().join(format!("p-discovery-tools-{}-{label}", std::process::id()));
+      std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+      Self(directory)
+    }
+
+    fn put(&self, name: &str, mode: u32) {
+      let path = self.0.join(name);
+      std::fs::write(&path, []).unwrap();
+      std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+  }
+
+  impl Drop for ToolDirectory {
+    fn drop(&mut self) {
+      std::fs::remove_dir_all(&self.0).unwrap();
+    }
+  }
+
+  #[test]
+  fn missing_tool_reports_ps_and_lsof_truthfully() {
+    let tools = ToolDirectory::new("missing");
+    tools.put("lsof", 0o700);
+    assert_eq!(required_tools_missing_from(tools.0.as_os_str()), Some("ps"));
+    tools.put("ps", 0o700);
+    assert_eq!(required_tools_missing_from(tools.0.as_os_str()), None);
+    std::fs::remove_file(tools.0.join("lsof")).unwrap();
+    assert_eq!(
+      required_tools_missing_from(tools.0.as_os_str()),
+      Some("lsof")
+    );
+    tools.put("ps", 0o600);
+    assert_eq!(required_tools_missing_from(tools.0.as_os_str()), Some("ps"));
+  }
+
+  #[test]
+  fn unavailable_earlier_path_entries_do_not_hide_later_executables() {
+    let first = ToolDirectory::new("first");
+    let second = ToolDirectory::new("second");
+    std::fs::create_dir(first.0.join("ps")).unwrap();
+    first.put("lsof", 0o600);
+    second.put("ps", 0o700);
+    second.put("lsof", 0o700);
+    let path = std::env::join_paths([&first.0, &second.0]).unwrap();
+    assert_eq!(required_tools_missing_from(&path), None);
+    std::fs::remove_file(second.0.join("ps")).unwrap();
+    assert_eq!(required_tools_missing_from(&path), Some("ps"));
+  }
 
   fn probe(port: u16, status: u16) -> Probe {
     Probe {

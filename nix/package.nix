@@ -1,34 +1,48 @@
 {
   lib,
   buildRustPackage,
+  darwin,
   lsof,
+  makeBinaryWrapper,
   stdenv,
 }:
 
-buildRustPackage {
-  pname = "porthmeus";
-  # One version: Cargo.toml's, which the binary prints and the release tag carries.
-  inherit ((lib.importTOML ../Cargo.toml).package) version;
+let
+  processTools = [
+    darwin.ps
+    lsof
+  ];
+in
+buildRustPackage (
+  {
+    pname = "porthmeus";
+    # One version: Cargo.toml's, which the binary prints and the release tag carries.
+    inherit ((lib.importTOML ../Cargo.toml).package) version;
 
-  src = lib.cleanSource ../.;
+    src = lib.cleanSource ../.;
 
-  cargoLock.lockFile = ../Cargo.lock;
+    cargoLock.lockFile = ../Cargo.lock;
 
-  # Darwin's process inspection uses lsof; the build sandbox has no system PATH.
-  nativeCheckInputs = lib.optionals stdenv.hostPlatform.isDarwin [ lsof ];
+    # `p` is the short command, as in the release archives.
+    postInstall = ''
+      ln -s porthmeus "$out/bin/p"
+    '';
 
-  # `p` is the short command, as in the release archives.
-  postInstall = ''
-    ln -s porthmeus "$out/bin/p"
-  '';
-
-  # Nothing is wrapped: Porthmeus talks to tailscaled's LocalAPI socket, and only
-  # falls back to a `tailscale` CLI on PATH where no socket exists.
-  meta = {
-    description = "Expose local development servers privately over Tailscale";
-    homepage = "https://porthmeus.com";
-    license = lib.licenses.mit;
-    mainProgram = "porthmeus";
-    platforms = lib.platforms.unix;
-  };
-}
+    meta = {
+      description = "Expose local development servers privately over Tailscale";
+      homepage = "https://porthmeus.com";
+      license = lib.licenses.mit;
+      mainProgram = "porthmeus";
+      platforms = lib.platforms.unix;
+    };
+  }
+  // lib.optionalAttrs stdenv.hostPlatform.isDarwin {
+    # The same inspection tools are needed in checks and after installation.
+    nativeBuildInputs = [ makeBinaryWrapper ];
+    nativeCheckInputs = processTools;
+    postFixup = ''
+      wrapProgram "$out/bin/porthmeus" \
+        --prefix PATH : ${lib.makeBinPath processTools}
+    '';
+  }
+)
