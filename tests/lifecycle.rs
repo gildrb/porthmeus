@@ -1886,3 +1886,536 @@ fn gated_child_fixture() {
   eprintln!("child-exit-{code}");
   std::process::exit(i32::from(code));
 }
+
+struct DashboardPty {
+  child: Child,
+  master: fs::File,
+  slave: fs::File,
+  original: libc::termios,
+  output: Vec<u8>,
+}
+
+impl DashboardPty {
+  fn start(fixture: &Fixture, columns: u16, rows: u16) -> Self {
+    use std::os::fd::FromRawFd;
+
+    let mut master = -1;
+    let mut slave = -1;
+    let mut size = libc::winsize {
+      ws_row: rows,
+      ws_col: columns,
+      ws_xpixel: 0,
+      ws_ypixel: 0,
+    };
+    // Both descriptors are new, exclusively owned PTY endpoints on success.
+    assert_eq!(
+      unsafe {
+        libc::openpty(
+          &mut master,
+          &mut slave,
+          std::ptr::null_mut(),
+          std::ptr::null_mut(),
+          std::ptr::addr_of_mut!(size),
+        )
+      },
+      0,
+      "create dashboard PTY: {}",
+      std::io::Error::last_os_error()
+    );
+    let master = unsafe { fs::File::from_raw_fd(master) };
+    let slave = unsafe { fs::File::from_raw_fd(slave) };
+    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0, "read PTY descriptor flags");
+    assert_eq!(
+      unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+      0,
+      "make dashboard PTY nonblocking"
+    );
+    let original = Self::mode(&slave);
+    assert_ne!(original.c_lflag & libc::ICANON, 0, "PTY starts canonical");
+    assert_ne!(original.c_lflag & libc::ECHO, 0, "PTY starts with echo");
+    let child = fixture
+      .api(&["dashboard"])
+      .stdin(Stdio::from(slave.try_clone().expect("PTY input")))
+      .stdout(Stdio::from(slave.try_clone().expect("PTY output")))
+      .stderr(Stdio::from(slave.try_clone().expect("PTY diagnostics")))
+      .spawn()
+      .expect("start dashboard on actual terminal");
+    let mut terminal = Self {
+      child,
+      master,
+      slave,
+      original,
+      output: Vec::new(),
+    };
+    terminal.expect_text("\x1b[?1049h\x1b[?25l");
+    let raw = Self::mode(&terminal.slave);
+    assert_eq!(raw.c_lflag & (libc::ICANON | libc::ECHO), 0);
+    terminal
+  }
+
+  fn mode(slave: &fs::File) -> libc::termios {
+    let mut mode = unsafe { std::mem::zeroed() };
+    assert_eq!(
+      unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut mode) },
+      0,
+      "read actual PTY terminal mode"
+    );
+    mode
+  }
+
+  fn drain(&mut self) {
+    let mut bytes = [0; 16384];
+    loop {
+      match self.master.read(&mut bytes) {
+        Ok(0) => return,
+        Ok(length) => self.output.extend_from_slice(&bytes[..length]),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+        Err(error) => panic!("read dashboard PTY: {error}"),
+      }
+    }
+  }
+
+  fn poll(&mut self, deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    assert!(
+      !remaining.is_zero(),
+      "dashboard did not reach expected state: {}",
+      String::from_utf8_lossy(&self.output)
+    );
+    let mut descriptor = libc::pollfd {
+      fd: self.master.as_raw_fd(),
+      events: libc::POLLIN,
+      revents: 0,
+    };
+    let milliseconds = remaining.as_millis().clamp(1, 20) as libc::c_int;
+    let result = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
+    assert!(
+      result >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted,
+      "poll dashboard PTY"
+    );
+    self.drain();
+  }
+
+  fn expect_output(&mut self, ready: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + LIMIT;
+    while !ready(&String::from_utf8_lossy(&self.output)) {
+      assert!(
+        self.child.try_wait().expect("dashboard status").is_none(),
+        "dashboard exited before expected output: {}",
+        String::from_utf8_lossy(&self.output)
+      );
+      self.poll(deadline);
+    }
+  }
+
+  fn expect_text(&mut self, expected: &str) {
+    self.expect_output(|output| output.contains(expected));
+  }
+
+  fn expect_layout(&mut self, columns: usize, rows: usize, session_column: usize) {
+    use unicode_width::UnicodeWidthStr;
+
+    self.expect_output(|output| {
+      for frame in output.split("\x1b[H").skip(1) {
+        let Some((frame, _)) = frame.split_once("\x1b[J") else {
+          continue;
+        };
+        let visible = dashboard_visible_text(frame);
+        let has_layout = visible.split('\n').any(|line| {
+          line
+            .find("Session:")
+            .is_some_and(|offset| line[..offset].width() == session_column)
+        });
+        if has_layout {
+          assert_eq!(
+            visible.split('\n').count(),
+            rows,
+            "frame fits terminal height"
+          );
+          for line in visible.split('\n') {
+            assert!(
+              line.width() < columns,
+              "frame leaves final terminal column unused: {line:?}"
+            );
+          }
+          assert!(visible.contains("q quit"), "quit action remains visible");
+          return true;
+        }
+      }
+      false
+    });
+  }
+
+  fn send(&mut self, keys: &[u8]) {
+    self.drain();
+    self.output.clear();
+    self.master.write_all(keys).expect("dashboard key input");
+  }
+
+  fn resize(&mut self, columns: u16, rows: u16) {
+    self.drain();
+    self.output.clear();
+    let size = libc::winsize {
+      ws_row: rows,
+      ws_col: columns,
+      ws_xpixel: 0,
+      ws_ypixel: 0,
+    };
+    assert_eq!(
+      unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::TIOCSWINSZ, &size) },
+      0,
+      "resize dashboard terminal"
+    );
+    assert!(porthmeus::signal::signal_pid(
+      self.child.id(),
+      libc::SIGWINCH
+    ));
+  }
+
+  fn finished(&mut self) {
+    let deadline = Instant::now() + LIMIT;
+    let status = loop {
+      if let Some(status) = self.child.try_wait().expect("wait for dashboard") {
+        break status;
+      }
+      self.poll(deadline);
+    };
+    self.drain();
+    assert!(
+      status.success(),
+      "dashboard exit: {status}; {}",
+      String::from_utf8_lossy(&self.output)
+    );
+    assert!(
+      String::from_utf8_lossy(&self.output).contains("\x1b[?25h\x1b[?1049l"),
+      "dashboard restores cursor and leaves alternate screen"
+    );
+    let restored = Self::mode(&self.slave);
+    assert_eq!(
+      restored.c_iflag, self.original.c_iflag,
+      "input flags restored"
+    );
+    assert_eq!(
+      restored.c_oflag, self.original.c_oflag,
+      "output flags restored"
+    );
+    assert_eq!(
+      restored.c_cflag, self.original.c_cflag,
+      "control flags restored"
+    );
+    assert_eq!(
+      restored.c_lflag, self.original.c_lflag,
+      "local flags restored"
+    );
+    assert_eq!(
+      restored.c_cc, self.original.c_cc,
+      "control characters restored"
+    );
+  }
+
+  fn quit(&mut self) {
+    self.send(b"q");
+    self.finished();
+  }
+}
+
+impl Drop for DashboardPty {
+  fn drop(&mut self) {
+    let _ = self.child.kill();
+    let _ = self.child.wait();
+  }
+}
+
+fn dashboard_session(fixture: &Fixture, runtime: &Fixture, owned: bool) -> ManagedSession {
+  dashboard_session_record(fixture, runtime, owned).0
+}
+
+fn dashboard_session_record(
+  fixture: &Fixture,
+  runtime: &Fixture,
+  owned: bool,
+) -> (ManagedSession, serde_json::Value) {
+  let mut command = fixture.detached(owned);
+  command.env("XDG_RUNTIME_DIR", &runtime.directory);
+  let started = json_output(command, 0);
+  let managed = ManagedSession::remember(runtime, &started["session"]);
+  assert_eq!(started["reused"], false, "each fixture starts a new owner");
+  assert!(
+    started["session"]["primary_route"]["url"].is_string(),
+    "dashboard precondition: session has a committed route"
+  );
+  if owned {
+    for name in ["leader.pid", "descendant.pid"] {
+      assert!(
+        running(read_pid(&fixture.directory.join(name))),
+        "dashboard precondition: owned command tree is live"
+      );
+    }
+  }
+  (managed, started)
+}
+
+fn dashboard_ids(runtime: &Fixture) -> Vec<String> {
+  let document = json_output(runtime.api(&["list", "--json"]), 0);
+  let mut ids: Vec<_> = document["sessions"]
+    .as_array()
+    .expect("authenticated session list")
+    .iter()
+    .map(|session| {
+      session["session_id"]
+        .as_str()
+        .expect("session identity")
+        .to_owned()
+    })
+    .collect();
+  ids.sort();
+  ids
+}
+
+#[test]
+fn dashboard_one_confirmation_stops_frozen_sessions_not_new_or_external_servers() {
+  let runtime = Fixture::new();
+  let owned: [Fixture; 3] = std::array::from_fn(|_| Fixture::new());
+  let attachment = Fixture::new();
+  let mut sessions: Vec<_> = owned
+    .iter()
+    .map(|fixture| dashboard_session(fixture, &runtime, true))
+    .collect();
+  sessions.push(dashboard_session(&attachment, &runtime, false));
+  let mut selected: Vec<_> = sessions.iter().map(|session| session.id.clone()).collect();
+  selected.sort();
+  assert_eq!(dashboard_ids(&runtime), selected);
+  let mut terminal = DashboardPty::start(&runtime, 160, 36);
+  terminal.expect_text("4 managed | 0 marked");
+  terminal.send(b"a");
+  terminal.expect_text("4 managed | 4 marked");
+  terminal.send(b"x");
+  terminal.expect_text("Review 4 managed sessions");
+  terminal.expect_text("Stop 3 servers; unpublish 1 attachments.");
+  for session in &sessions {
+    terminal.expect_text(&session.id);
+  }
+  let late_fixture = Fixture::new();
+  let late = dashboard_session(&late_fixture, &runtime, true);
+  assert!(!selected.contains(&late.id));
+  assert_eq!(dashboard_ids(&runtime).len(), 5);
+  terminal.send(b"y");
+  terminal.expect_text("Completed: 4 succeeded; 0 failed.");
+  for fixture in &owned {
+    assert_dashboard_stopped(fixture, true);
+    assert!(
+      running(fixture.backend.child.id()),
+      "external target survives"
+    );
+  }
+  assert_dashboard_stopped(&attachment, false);
+  assert!(
+    running(attachment.backend.child.id()),
+    "unpublished target survives"
+  );
+  assert!(TcpStream::connect(("127.0.0.1", attachment.port)).is_ok());
+  assert!(
+    running(runtime.backend.child.id()),
+    "unrelated listener survives"
+  );
+  assert!(TcpStream::connect(("127.0.0.1", runtime.port)).is_ok());
+  assert_eq!(
+    dashboard_ids(&runtime).as_slice(),
+    std::slice::from_ref(&late.id)
+  );
+  assert!(late_fixture.directory.join("route.ready").exists());
+  assert!(running(read_pid(
+    &late_fixture.directory.join("leader.pid")
+  )));
+  terminal.send(b"yq");
+  terminal.finished();
+  assert_eq!(
+    dashboard_ids(&runtime).as_slice(),
+    std::slice::from_ref(&late.id),
+    "idle y never stops"
+  );
+}
+
+#[test]
+fn dashboard_cancel_and_idle_confirmation_have_no_stop_effects() {
+  let runtime = Fixture::new();
+  let owned = Fixture::new();
+  let attachment = Fixture::new();
+  let command = dashboard_session(&owned, &runtime, true);
+  let target = dashboard_session(&attachment, &runtime, false);
+  let before = dashboard_ids(&runtime);
+  let mut terminal = DashboardPty::start(&runtime, 120, 28);
+  terminal.expect_text("2 managed | 0 marked");
+  terminal.send(b"a");
+  terminal.expect_text("2 managed | 2 marked");
+  terminal.send(b"x");
+  terminal.expect_text("Review 2 managed sessions");
+  terminal.send(b"\x1b");
+  terminal.expect_text("Cancelled. No stop requested.");
+  terminal.send(b"yx");
+  terminal.expect_text("Review 2 managed sessions");
+  terminal.send(b"q");
+  terminal.expect_text("Cancelled. No stop requested.");
+  terminal.quit();
+  assert_eq!(dashboard_ids(&runtime), before, "cancel keeps exact owners");
+  assert!(before.contains(&command.id));
+  assert!(before.contains(&target.id));
+  assert!(owned.directory.join("route.ready").exists());
+  assert!(attachment.directory.join("route.ready").exists());
+  assert!(running(read_pid(&owned.directory.join("leader.pid"))));
+  assert!(running(read_pid(&owned.directory.join("descendant.pid"))));
+  assert!(running(attachment.backend.child.id()));
+}
+
+#[test]
+fn dashboard_review_never_stops_a_restarted_session_generation() {
+  let runtime = Fixture::new();
+  let owned = Fixture::new();
+  let attachment = Fixture::new();
+  let old = dashboard_session(&owned, &runtime, true);
+  let target = dashboard_session(&attachment, &runtime, false);
+  let mut terminal = DashboardPty::start(&runtime, 160, 32);
+  terminal.expect_text("2 managed | 0 marked");
+  terminal.send(b"a");
+  terminal.expect_text("2 managed | 2 marked");
+  terminal.send(b"x");
+  terminal.expect_text("Review 2 managed sessions");
+  terminal.expect_text(&old.id);
+  terminal.expect_text(&target.id);
+  json_output(runtime.api(&["stop", &old.id, "--json"]), 0);
+  assert_dashboard_stopped(&owned, true);
+  let replacement = dashboard_session(&owned, &runtime, true);
+  assert_ne!(
+    old.id, replacement.id,
+    "restart changes authenticated generation"
+  );
+  terminal.send(b"y");
+  terminal.expect_text("Completed: 1 succeeded; 1 failed.");
+  terminal.expect_text(&old.id);
+  assert_dashboard_stopped(&attachment, false);
+  assert_eq!(
+    dashboard_ids(&runtime).as_slice(),
+    std::slice::from_ref(&replacement.id)
+  );
+  assert!(running(read_pid(&owned.directory.join("leader.pid"))));
+  assert!(owned.directory.join("route.ready").exists());
+  assert!(running(attachment.backend.child.id()));
+  terminal.quit();
+  assert_eq!(
+    dashboard_ids(&runtime).as_slice(),
+    std::slice::from_ref(&replacement.id)
+  );
+}
+
+#[test]
+fn dashboard_narrow_resize_quit_and_signal_restore_the_real_terminal() {
+  let runtime = Fixture::new();
+  let fixture = Fixture::new();
+  let session = dashboard_session(&fixture, &runtime, true);
+  for signal in [None, Some(libc::SIGTERM)] {
+    let mut terminal = DashboardPty::start(&runtime, 100, 24);
+    terminal.expect_text("1 managed | 0 marked");
+    terminal.expect_layout(100, 24, 47);
+    terminal.resize(36, 12);
+    terminal.expect_layout(36, 12, 0);
+    if let Some(signal) = signal {
+      assert!(porthmeus::signal::signal_pid(terminal.child.id(), signal));
+      terminal.finished();
+    } else {
+      terminal.quit();
+    }
+    assert_eq!(
+      dashboard_ids(&runtime).as_slice(),
+      std::slice::from_ref(&session.id)
+    );
+    assert!(running(read_pid(&fixture.directory.join("leader.pid"))));
+  }
+}
+
+#[test]
+fn dashboard_without_a_terminal_reports_real_managed_sessions_without_stopping_them() {
+  let runtime = Fixture::new();
+  let owned = Fixture::new();
+  let attachment = Fixture::new();
+  let (command, command_start) = dashboard_session_record(&owned, &runtime, true);
+  let (target, target_start) = dashboard_session_record(&attachment, &runtime, false);
+  let before = dashboard_ids(&runtime);
+  let mut dashboard = Process::start(runtime.api(&["dashboard"]));
+  assert!(dashboard.wait().success());
+  let output = dashboard.finished_output();
+  assert!(
+    !output.contains('\x1b'),
+    "non-TTY output has no terminal escapes"
+  );
+  assert!(output.contains("Managed sessions"), "{output}");
+  for (managed, started, effect) in [
+    (&command, &command_start, "stop server"),
+    (&target, &target_start, "unpublish attachment"),
+  ] {
+    let session = &started["session"];
+    let url = session["primary_route"]["url"]
+      .as_str()
+      .expect("exact startup URL");
+    let directory = session["cwd"].as_str().expect("canonical startup project");
+    let argv: Vec<_> = session["command"]
+      .as_array()
+      .expect("startup command argv")
+      .iter()
+      .map(|argument| argument.as_str().expect("command argument"))
+      .collect();
+    let expected = format!("{} | {effect} | {url} | {directory} | {argv:?}", managed.id);
+    assert!(
+      output.lines().any(|line| line == expected),
+      "exact managed identity, effect, URL, project and argv: {expected:?}; {output}"
+    );
+  }
+  assert_eq!(
+    dashboard_ids(&runtime),
+    before,
+    "printing a table has no stop effects"
+  );
+  assert!(owned.directory.join("route.ready").exists());
+  assert!(attachment.directory.join("route.ready").exists());
+  assert!(running(read_pid(&owned.directory.join("leader.pid"))));
+  assert!(running(attachment.backend.child.id()));
+}
+
+fn assert_dashboard_stopped(fixture: &Fixture, owned: bool) {
+  assert!(
+    fixture.directory.join("cleaned").exists(),
+    "session's Serve process completed cleanup"
+  );
+  assert!(!fixture.directory.join("route.ready").exists());
+  assert!(!fixture.directory.join("route.json").exists());
+  assert!(!running(read_pid(&fixture.directory.join("serve.pid"))));
+  if owned {
+    for name in ["leader.pid", "descendant.pid"] {
+      assert!(
+        !running(read_pid(&fixture.directory.join(name))),
+        "selected owned command tree stopped"
+      );
+    }
+  }
+}
+
+fn dashboard_visible_text(frame: &str) -> String {
+  let mut visible = String::new();
+  let mut characters = frame.chars();
+  while let Some(character) = characters.next() {
+    match character {
+      '\x1b' => {
+        assert_eq!(characters.next(), Some('['), "renderer emits CSI escapes");
+        for control in characters.by_ref() {
+          if ('@'..='~').contains(&control) {
+            break;
+          }
+        }
+      }
+      '\r' => {}
+      character => visible.push(character),
+    }
+  }
+  visible
+}

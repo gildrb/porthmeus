@@ -471,7 +471,9 @@ pub fn usage_text() -> String {
   text.push_str("    \tJSON errors: usage=2, missing session=3, timeout=4, other failure=1\n");
   text.push_str("    \tprint the HTTPS URLs running Porthmeus sessions published\n");
   text.push_str("       porthmeus dashboard\n");
-  text.push_str("    \tlist listening servers and stop the ones you no longer need\n");
+  text.push_str("    \tmanaged sessions by default; Tab inspects all listeners (never batched)\n");
+  text.push_str("    \tSpace marks; a toggles all; x reviews; y confirms one frozen batch\n");
+  text.push_str("    \tstop owned servers; unpublish attachments without stopping their servers\n");
   text.push_str("Options:\n");
   text.push_str("  -https int\n    \tHTTPS port of the app's route (default: its local port)\n");
   text.push_str("  -tailscale-cli string\n    \tpath to Tailscale CLI\n");

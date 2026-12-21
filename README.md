@@ -15,7 +15,7 @@ curl -fsSL https://porthmeus.com/install | sh
 
 ## Run a server
 
-Run from the project's directory:
+Prefix the normal development command with `p`, from the project's directory:
 
 ```sh
 p vp dev
@@ -53,7 +53,10 @@ LocalAPI publishes the discovered app and helper loopback listeners, app first. 
 
 ## Keep sessions bounded
 
-Idle expiry begins when publication is ready. Authorized HTTP requests reset the clock; rejected Host/Origin traffic, WebSocket frames and pings do not. An idle HMR connection alone cannot prevent expiry. Expiry stops the owned command, removes this session's routes, and exits successfully.
+Idle expiry begins when publication is ready. Authorized HTTP requests reset the clock; rejected
+Host/Origin traffic, WebSocket frames and pings do not. An idle HMR connection alone cannot prevent
+expiry. Expiry stops the owned command and removes this session's routes; target-only attachments
+unpublish without stopping the external server.
 
 Managed stdout/stderr logs retain at most 64 KiB per live session. `log_path` names the private live log; foreground sessions have no managed log. Logs and control endpoints are removed on termination, including supervisor death. Owned command groups and CLI Serve helpers have Unix guardians; cleanup is not dependent on a terminal remaining open or an escaped descendant closing inherited output.
 
@@ -73,13 +76,39 @@ Pre-management sessions still support plain `p url`. They cannot provide trustwo
 
 Browser `localhost` means the viewing device, not the development machine. Prefer relative, same-origin API and WebSocket URLs; proxy a backend or DevTools endpoint through the app when needed. Keep development ports stable across restarts rather than allowing a tool to silently move to the next port. Do not disable Host, Origin, CORS, TLS, or authentication checks to make remote access work.
 
-## Inspect listening servers
+## Manage sessions
 
 ```sh
 p dashboard
 ```
 
-The dashboard lists listening servers owned by the current user, with URL, directory, and command. `x` stops the selected row, a second `x` offers force-kill, `r` refreshes, and `q` quits. Machine control uses `list` and precise session identities instead.
+The dashboard opens in the managed-session view: one row per authenticated session ID, including
+sessions still starting. Each row shows the project directory, actual command, and primary URL;
+helper routes are secondary details. Both foreground `p COMMAND` and detached `p start COMMAND`
+sessions appear here.
+
+| Key | Action |
+| --- | --- |
+| `Space` | Toggle the current session's mark. |
+| `a` | Toggle marks for all current managed sessions. |
+| `x` | Review the marked session IDs, or the current session when none are marked. |
+| `y` during review | Confirm the entire frozen batch once. |
+| `Esc` or any other key during review | Cancel without stopping anything. |
+| `Tab` | Switch between managed sessions and the all-listener inspector. |
+| `r` / `q` | Refresh / quit. |
+
+Review shows the scope and count, separating owned servers to stop from attachments to unpublish.
+Marks and selection follow session IDs, not row positions. The batch freezes at review: new or
+restarted sessions are never added. `y` outside review does nothing. Independent stops continue after
+a failure; failed session IDs and their errors remain visible, without falling back to PID signals.
+
+The all-listener inspector is separate. External and legacy listeners never enter managed batches;
+manual process stops retain their own per-process confirmation. Control or inspection errors are
+reported, not treated as an empty successful result. Machine cleanup uses `p list --json` and
+`p stop SESSION_ID --json`.
+
+The dashboard does not send HTTP keepalive requests. Leaving it open does not prevent the default
+30-minute idle expiry.
 
 ## Security and setup
 

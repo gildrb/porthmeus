@@ -426,9 +426,15 @@ impl FailureKind {
 }
 
 #[derive(Debug)]
-struct Failure {
+pub(crate) struct Failure {
   kind: FailureKind,
   message: String,
+}
+
+impl std::fmt::Display for Failure {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str(&self.message)
+  }
 }
 
 impl Failure {
@@ -501,7 +507,7 @@ impl Failure {
         },
       });
     } else {
-      eprintln!("porthmeus: {}", self.message);
+      eprintln!("porthmeus: {self}");
       if !logs.is_empty() {
         eprintln!("{logs}");
       }
@@ -583,7 +589,7 @@ fn inspect(path: &Path, id: &str, deadline: Option<Instant>) -> Result<Option<Se
   Ok(Some(session))
 }
 
-fn sessions(deadline: Option<Instant>) -> Result<Vec<Session>, Failure> {
+pub(crate) fn sessions(deadline: Option<Instant>) -> Result<Vec<Session>, Failure> {
   let directory = private_directory("porthmeus-control").map_err(Failure::state)?;
   let mut sessions = Vec::new();
   for entry in std::fs::read_dir(directory).map_err(Failure::state)? {
@@ -704,7 +710,7 @@ pub fn run(args: Vec<String>) -> i32 {
   }
 }
 
-fn stop_session(id: &str) -> Result<(), Failure> {
+pub(crate) fn stop_session(id: &str) -> Result<(), Failure> {
   if !valid_id(id) {
     return Err(Failure::new(
       FailureKind::Usage,
