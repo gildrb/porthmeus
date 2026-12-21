@@ -1,6 +1,8 @@
 {
   lib,
   buildRustPackage,
+  lsof,
+  stdenv,
 }:
 
 buildRustPackage {
@@ -11,6 +13,9 @@ buildRustPackage {
   src = lib.cleanSource ../.;
 
   cargoLock.lockFile = ../Cargo.lock;
+
+  # Darwin's process inspection uses lsof; the build sandbox has no system PATH.
+  nativeCheckInputs = lib.optionals stdenv.hostPlatform.isDarwin [ lsof ];
 
   # `p` is the short command, as in the release archives.
   postInstall = ''
