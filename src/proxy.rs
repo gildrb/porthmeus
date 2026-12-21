@@ -796,22 +796,19 @@ mod tests {
       ErrorKind::WouldBlock
     );
 
-    let backend = Backend::from_addresses(
-      [
-        "127.0.0.1:0".parse().expect("address"),
-        "[::1]:0".parse().expect("address"),
-      ]
-      .into_iter(),
-    )
-    .expect("unavailable loopback candidates");
-    let error = backend
-      .connect(Duration::from_millis(100))
-      .expect_err("no listener");
-    assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+    let last_address = "[::1]:0".parse().expect("address");
+    let timeout = Duration::from_millis(100);
+    let expected = TcpStream::connect_timeout(&last_address, timeout).expect_err("no listener");
+    let backend =
+      Backend::from_addresses(["127.0.0.1:0".parse().expect("address"), last_address].into_iter())
+        .expect("unavailable loopback candidates");
+    let error = backend.connect(timeout).expect_err("no listener");
+    assert_eq!(error.kind(), expected.kind());
     assert!(
-      error.raw_os_error().is_some(),
-      "retain the socket error cause"
+      expected.raw_os_error().is_some(),
+      "native socket error cause"
     );
+    assert_eq!(error.raw_os_error(), expected.raw_os_error());
   }
 
   #[test]
