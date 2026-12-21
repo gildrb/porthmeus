@@ -123,17 +123,48 @@ impl LocalApi {
   }
 
   pub fn status(&self) -> Result<String, String> {
-    let response = self
-      .exchange(
-        "GET",
-        "/localapi/v0/status?peers=false",
-        None,
-        None,
-        Startup::default(),
-      )
-      .map_err(|error| error.to_string())?;
+    self
+      .status_with(Startup::default())
+      .map_err(|error| error.to_string())
+  }
+
+  pub(crate) fn status_cancellable(
+    &self,
+    deadline: Instant,
+    cancellation: Cancellation<'_>,
+  ) -> Result<String, PublishError> {
+    self.status_with(Startup {
+      deadline: Some(deadline),
+      cancellation,
+    })
+  }
+
+  fn status_with(&self, startup: Startup<'_>) -> Result<String, PublishError> {
+    let response = self.exchange(
+      "GET",
+      "/localapi/v0/status?peers=false",
+      None,
+      None,
+      startup,
+    )?;
     expect_ok(&response, "status")?;
-    String::from_utf8(response.body).map_err(|error| format!("parse status: {error}"))
+    String::from_utf8(response.body)
+      .map_err(|error| PublishError::Failed(format!("parse status: {error}")))
+  }
+
+  pub(crate) fn open_routes_cancellable(
+    &self,
+    routes: &[PublishedRoute],
+    deadline: Instant,
+    cancellation: Cancellation<'_>,
+  ) -> Result<Session, PublishError> {
+    self.open_route_with(
+      routes,
+      Startup {
+        deadline: Some(deadline),
+        cancellation,
+      },
+    )
   }
 
   /// The Serve config JSON and its ETag.
@@ -333,9 +364,10 @@ impl Session {
 
   /// Discards pending notifications without parsing them. Returns false
   /// once tailscaled ended the session (restart, reset, or config change).
+  /// Each call drains at most 64 KiB so a notification flood cannot starve lifetime cancellation.
   pub fn drain(&mut self) -> bool {
     let mut buffer = [0u8; 4096];
-    loop {
+    for _ in 0..16 {
       match self.stream.read(&mut buffer) {
         Ok(0) => return false,
         Ok(_) => {}
@@ -344,6 +376,7 @@ impl Session {
         Err(_) => return false,
       }
     }
+    true
   }
 }
 
@@ -603,6 +636,7 @@ mod tests {
 
   #[derive(Clone, Copy, Debug, PartialEq, Eq)]
   enum Stage {
+    Status,
     Watch,
     Get,
     Post,
@@ -707,8 +741,17 @@ mod tests {
     let mut remaining = head.as_bytes();
     if matches!(replies, Replies::Drip(dripped) if dripped == stage) {
       for byte in &head.as_bytes()[..20] {
-        if operation.write_all(stream, &[*byte]).is_err() {
-          return;
+        match operation.write_all(stream, &[*byte]) {
+          Ok(()) => {}
+          Err(SocketError::Io(error))
+            if matches!(
+              error.kind(),
+              ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+            ) =>
+          {
+            return;
+          }
+          Err(error) => panic!("write dripped response: {error}"),
         }
         if operation
           .wait(
@@ -719,10 +762,12 @@ mod tests {
           .expect("drip cadence")
         {
           let mut input = [0];
-          assert_eq!(
-            operation.read(stream, &mut input).expect("client closes"),
-            0
-          );
+          match operation.read(stream, &mut input) {
+            Ok(0) => {}
+            // Canceling with unread response bytes can reset this exchange instead of EOF.
+            Err(SocketError::Io(error)) if error.kind() == ErrorKind::ConnectionReset => {}
+            other => panic!("drip client did not disconnect: {other:?}"),
+          }
           return;
         }
       }
@@ -784,6 +829,14 @@ mod tests {
           }
           assert_eq!(request.headers["host"], "local-tailscaled.sock");
           match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/localapi/v0/status?peers=false") => {
+              let _ = arrived_tx.send(Stage::Status);
+              let body = concat!(
+                r#"{"BackendState":"Running","Self":{"DNSName":"node.ts.net.","#,
+                r#""Capabilities":["https"]}}"#
+              );
+              respond(&mut stream, 200, 1, body.as_bytes(), replies, Stage::Status);
+            }
             ("GET", path) if path.starts_with("/localapi/v0/watch-ipn-bus?") => {
               let _ = arrived_tx.send(Stage::Watch);
               if matches!(replies, Replies::Hold(Stage::Watch)) {
@@ -1247,5 +1300,222 @@ mod tests {
       body: b"must be root to serve a path or Unix socket".to_vec(),
     };
     assert!(!is_root_only_refusal(&forbidden));
+  }
+
+  fn publisher_request(dns: &str, routes: serde_json::Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+      "version": 1,
+      "dns_name": dns,
+      "timeout_ms": 2000,
+      "routes": routes,
+    }))
+    .unwrap();
+    bytes.push(b'\n');
+    bytes
+  }
+
+  fn publisher_pipe() -> (std::fs::File, std::fs::File) {
+    use std::os::fd::FromRawFd;
+    let mut fds = [-1; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    for fd in fds {
+      assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+        0
+      );
+    }
+    unsafe {
+      (
+        std::fs::File::from_raw_fd(fds[0]),
+        std::fs::File::from_raw_fd(fds[1]),
+      )
+    }
+  }
+
+  #[test]
+  fn delegated_root_validation_and_wrong_dns_never_mutate_serve() {
+    for frame in [
+      publisher_request(
+        "other.ts.net",
+        serde_json::json!([
+          {"https_port": 5173, "bridge_port": 30001}
+        ]),
+      ),
+      publisher_request(
+        "node.ts.net",
+        serde_json::json!([
+          {"https_port": 5173, "bridge_port": 30001},
+          {"https_port": 443, "bridge_port": 30002}
+        ]),
+      ),
+      publisher_request(
+        "node.ts.net",
+        serde_json::json!([
+          {"https_port": 5173, "bridge_port": 30001, "path": "/srv/private"}
+        ]),
+      ),
+    ] {
+      let fake = FakeApi::new(Writes::Accept);
+      let (mut input, mut lease) = publisher_pipe();
+      let (mut response, mut output) = publisher_pipe();
+      lease.write_all(&frame).unwrap();
+      let socket = fake.api.socket.clone();
+      let result = crate::publisher::serve(&mut input, &mut output, || Some(LocalApi { socket }));
+      assert!(matches!(result, Err(PublishError::Failed(_))));
+      drop(output);
+      let mut bytes = Vec::new();
+      response.read_to_end(&mut bytes).unwrap();
+      assert!(
+        bytes.is_empty(),
+        "failed request never acknowledges readiness"
+      );
+      assert_eq!(fake.config(), root_routes());
+      assert!(fake.state.lock().unwrap().submitted.is_empty());
+    }
+  }
+
+  #[test]
+  fn delegated_operational_io_keeps_data_after_the_frame_visible_to_lease_polling() {
+    let fake = FakeApi::new(Writes::Accept);
+    let (input, mut lease) = publisher_pipe();
+    let (mut response, output) = publisher_pipe();
+    let mut frame = publisher_request(
+      "node.ts.net",
+      serde_json::json!([{"https_port": 5173, "bridge_port": 30001}]),
+    );
+    assert_eq!(frame.pop(), Some(b'\n'));
+    assert!(frame.len() < 1023);
+    frame.resize(1023, b' ');
+    frame.push(b'\n');
+    frame.extend_from_slice(b"unexpected lease bytes");
+    lease.write_all(&frame).unwrap();
+    // Use the entry point's real descriptor constructor, not a fixture-only IO type.
+    // Stdin's read-ahead would swallow this suffix while read_frame receives only 1024 bytes.
+    let (mut operational_input, mut operational_output) =
+      crate::publisher::operational_io(input.as_raw_fd(), output.as_raw_fd()).unwrap();
+    drop(input);
+    drop(output);
+    let socket = fake.api.socket.clone();
+    let result = crate::publisher::serve(&mut operational_input, &mut operational_output, || {
+      Some(LocalApi { socket })
+    });
+    assert!(matches!(result, Err(PublishError::Failed(_))));
+    assert_eq!(fake.config(), root_routes());
+    assert!(fake.state.lock().unwrap().submitted.is_empty());
+    drop(operational_output);
+    let mut bytes = Vec::new();
+    response.read_to_end(&mut bytes).unwrap();
+    assert!(
+      bytes.is_empty(),
+      "unexpected lease data cannot acknowledge publication"
+    );
+  }
+
+  #[test]
+  fn delegated_root_lease_cleanup_preserves_protected_and_racing_routes() {
+    for extra_input in [false, true] {
+      let fake = FakeApi::new(Writes::ConflictOnce);
+      let (mut input, mut lease) = publisher_pipe();
+      let (mut response, mut output) = publisher_pipe();
+      lease
+        .write_all(&publisher_request(
+          "node.ts.net",
+          serde_json::json!([
+            {"https_port": 5173, "bridge_port": 30001},
+            {"https_port": 9229, "bridge_port": 30002}
+          ]),
+        ))
+        .unwrap();
+      let socket = fake.api.socket.clone();
+      let root = thread::spawn(move || {
+        crate::publisher::serve(&mut input, &mut output, || Some(LocalApi { socket }))
+      });
+      use std::io::BufRead;
+      let mut ready = String::new();
+      std::io::BufReader::new(&mut response)
+        .read_line(&mut ready)
+        .unwrap();
+      assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&ready).unwrap(),
+        serde_json::json!({"status": "ready"})
+      );
+      let mut expected = root_routes();
+      expected["Foreground"]["concurrent-owner"] = concurrent_route();
+      let mut configured = fake.config();
+      let own = configured["Foreground"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fixture-1")
+        .unwrap();
+      assert_eq!(
+        own["Web"]["node.ts.net:5173"]["Handlers"]["/"]["Proxy"],
+        "http://127.0.0.1:30001"
+      );
+      assert_eq!(own["TCP"]["9229"]["HTTPS"], true);
+      assert_eq!(configured, expected);
+      if extra_input {
+        lease.write_all(b"unexpected input").unwrap();
+      } else {
+        drop(lease);
+      }
+      assert!(root.join().unwrap().is_ok());
+      fake.closed(1);
+      assert_eq!(
+        fake.config(),
+        expected,
+        "only delegated foreground routes are removed"
+      );
+      let mut quiet = Vec::new();
+      response.read_to_end(&mut quiet).unwrap();
+      assert!(quiet.is_empty(), "stdout stays quiet after readiness");
+    }
+  }
+
+  #[test]
+  fn delegated_parent_eof_cancels_status_watch_get_post_and_drips_promptly() {
+    for replies in [
+      Replies::Hold(Stage::Status),
+      Replies::Hold(Stage::Watch),
+      Replies::Hold(Stage::Get),
+      Replies::Hold(Stage::Post),
+      Replies::Drip(Stage::Get),
+      Replies::Drip(Stage::Post),
+    ] {
+      let stage = match replies {
+        Replies::Hold(stage) | Replies::Drip(stage) => stage,
+        Replies::Normal => unreachable!(),
+      };
+      let fake = FakeApi::with_replies(Writes::Accept, replies);
+      let (mut input, mut lease) = publisher_pipe();
+      let (_response, mut output) = publisher_pipe();
+      lease
+        .write_all(&publisher_request(
+          "node.ts.net",
+          serde_json::json!([
+            {"https_port": 5173, "bridge_port": 30001}
+          ]),
+        ))
+        .unwrap();
+      let socket = fake.api.socket.clone();
+      let root = thread::spawn(move || {
+        crate::publisher::serve(&mut input, &mut output, || Some(LocalApi { socket }))
+      });
+      fake.wait_for(stage);
+      let cancelled = Instant::now();
+      drop(lease);
+      assert!(matches!(root.join().unwrap(), Err(PublishError::Failed(_))));
+      assert!(
+        cancelled.elapsed() < Duration::from_secs(1),
+        "lease cancels blocked IO"
+      );
+      if stage != Stage::Status {
+        fake.closed(1);
+      }
+      assert_eq!(
+        fake.config(),
+        root_routes(),
+        "late success cannot retain a route"
+      );
+    }
   }
 }

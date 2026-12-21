@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Loopback HTTP target for the bridge. The address is pre-validated:
@@ -21,6 +23,8 @@ pub struct Config {
   pub command: Vec<String>,
   pub port: u16,
   pub tailscale_cli: Option<String>,
+  /// Explicit publication authority, independent of the status/config read transport.
+  pub publisher: Option<PathBuf>,
   pub target: Option<TargetUrl>,
   pub version: bool,
   pub timeout: Duration,
@@ -417,12 +421,24 @@ fn parse_runner(
     command,
     port: https_port.unwrap_or(0),
     tailscale_cli,
+    publisher: parse_publisher(std::env::var_os("PORTHMEUS_PUBLISHER"))?,
     target,
     version: false,
     timeout,
     idle_timeout,
     ignore,
   }))
+}
+
+fn parse_publisher(value: Option<OsString>) -> Result<Option<PathBuf>, String> {
+  let Some(value) = value else {
+    return Ok(None);
+  };
+  let path = PathBuf::from(value);
+  if !path.is_absolute() {
+    return Err("PORTHMEUS_PUBLISHER must name an absolute executable path".into());
+  }
+  Ok(Some(path))
 }
 
 fn parse_port(value: &str) -> Result<u16, String> {
@@ -494,8 +510,49 @@ pub fn usage_text() -> String {
      such as a plugin's\n    \thelper server; also read from PORTHMEUS_IGNORE\n",
   );
   text.push_str(
+    "Publication:\n    \tPORTHMEUS_PUBLISHER selects an absolute publisher executable; \
+     failure never falls back.\n    \tOptional privileged publication requires one-time \
+     administrator setup; run p normally,\n    \tnot sudo p. See README Security and setup.\n",
+  );
+  text.push_str(
     "Examples:\n  p start --json vp dev\n  p list --json\n  p url 5173 --json\n  \
      p stop <session-id> --json\n",
   );
   text
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::os::unix::ffi::OsStringExt;
+
+  #[test]
+  fn absent_publisher_preserves_ordinary_publication() {
+    assert_eq!(parse_publisher(None), Ok(None));
+  }
+
+  #[test]
+  fn empty_publisher_cannot_disable_explicit_delegation() {
+    assert!(parse_publisher(Some(OsString::new())).is_err());
+  }
+
+  #[test]
+  fn relative_publisher_cannot_resolve_through_cwd_or_path() {
+    for path in [
+      "porthmeus-publish",
+      "./porthmeus-publish",
+      "../porthmeus-publish",
+    ] {
+      assert!(parse_publisher(Some(path.into())).is_err(), "{path}");
+    }
+  }
+
+  #[test]
+  fn absolute_non_utf8_publisher_preserves_executable_path_bytes() {
+    let path = OsString::from_vec(b"/administrator/publish-\xff".to_vec());
+    assert_eq!(
+      parse_publisher(Some(path.clone())),
+      Ok(Some(PathBuf::from(path)))
+    );
+  }
 }

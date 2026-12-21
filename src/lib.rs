@@ -5,6 +5,7 @@ pub mod discovery;
 mod guardian;
 pub mod localapi;
 pub mod proxy;
+pub mod publisher;
 pub mod registry;
 pub mod runner;
 pub mod serve;

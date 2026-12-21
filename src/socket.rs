@@ -1,8 +1,8 @@
-//! Deadline-bounded Unix transport shared by LocalAPI and private control IPC.
+//! Deadline-bounded nonblocking transport shared by LocalAPI, control IPC, and publisher pipes.
 
 use crate::signal::{self, Events};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -41,9 +41,21 @@ pub(crate) enum Cancellation<'a> {
   #[default]
   None,
   Signals(&'a Events),
-  Lifetime(&'a UnixStream),
+  Lifetime(BorrowedFd<'a>),
 }
 
+impl<'a> Cancellation<'a> {
+  fn sources(self) -> (Option<&'a Events>, RawFd) {
+    match self {
+      Self::None => (None, -1),
+      Self::Signals(events) => (Some(events), -1),
+      Self::Lifetime(fd) => (None, fd.as_raw_fd()),
+    }
+  }
+}
+
+/// Every IO descriptor must already be nonblocking. Socket connect and pipe owners establish
+/// this before the first read/write; polling cannot bound an initially blocking syscall.
 pub(crate) struct Operation<'a> {
   deadline: Instant,
   cancellation: Cancellation<'a>,
@@ -59,30 +71,34 @@ impl<'a> Operation<'a> {
     }
   }
 
+  /// Pipe protocols have one caller-owned absolute budget, not a per-request socket cap.
+  pub(crate) fn until(deadline: Instant, cancellation: Cancellation<'a>) -> Self {
+    Self {
+      deadline,
+      cancellation,
+    }
+  }
+
   pub(crate) fn check(&self) -> Result<(), Error> {
-    match self.cancellation {
-      Cancellation::Signals(events) => {
-        if let Some(signal) = events.peek_signal() {
-          return Err(Error::Interrupted(signal));
-        }
+    let (events, lifetime) = self.cancellation.sources();
+    if let Some(signal) = events.and_then(Events::peek_signal) {
+      return Err(Error::Interrupted(signal));
+    }
+    if lifetime >= 0 {
+      let [completed, _] = signal::poll_with(
+        None,
+        &[(lifetime, libc::POLLIN), (-1, libc::POLLIN)],
+        Some(Duration::ZERO),
+      )?;
+      if completed {
+        return Err(
+          io::Error::new(
+            ErrorKind::ConnectionAborted,
+            "supervisor control endpoint is closing",
+          )
+          .into(),
+        );
       }
-      Cancellation::Lifetime(lifetime) => {
-        let [completed, _] = signal::poll_with(
-          None,
-          &[(lifetime.as_raw_fd(), libc::POLLIN), (-1, libc::POLLIN)],
-          Some(Duration::ZERO),
-        )?;
-        if completed {
-          return Err(
-            io::Error::new(
-              ErrorKind::ConnectionAborted,
-              "supervisor control endpoint is closing",
-            )
-            .into(),
-          );
-        }
-      }
-      Cancellation::None => {}
     }
     if Instant::now() >= self.deadline {
       return Err(Error::TimedOut);
@@ -100,15 +116,35 @@ impl<'a> Operation<'a> {
     let remaining = until
       .min(self.deadline)
       .saturating_duration_since(Instant::now());
-    let (events, completion) = match self.cancellation {
-      Cancellation::None => (None, -1),
-      Cancellation::Signals(events) => (Some(events), -1),
-      Cancellation::Lifetime(lifetime) => (None, lifetime.as_raw_fd()),
-    };
+    let (events, completion) = self.cancellation.sources();
     let [ready, _] = signal::poll_with(
       events,
       &[(fd, interests), (completion, libc::POLLIN)],
       Some(remaining),
+    )?;
+    self.check()?;
+    Ok(ready)
+  }
+
+  /// Watches both child output pipes within the same operation budget.
+  /// Lifetime cancellation reserves the second poll slot; it cannot be combined here.
+  pub(crate) fn wait_pipes(
+    &self,
+    output: RawFd,
+    diagnostics: RawFd,
+    until: Instant,
+  ) -> Result<[bool; 2], Error> {
+    self.check()?;
+    let (events, completion) = self.cancellation.sources();
+    assert_eq!(completion, -1, "pipe pair cannot also watch a lifetime");
+    let ready = signal::poll_with(
+      events,
+      &[(output, libc::POLLIN), (diagnostics, libc::POLLIN)],
+      Some(
+        until
+          .min(self.deadline)
+          .saturating_duration_since(Instant::now()),
+      ),
     )?;
     self.check()?;
     Ok(ready)
@@ -222,7 +258,11 @@ impl<'a> Operation<'a> {
     }
   }
 
-  pub(crate) fn write_all(&self, stream: &mut UnixStream, mut body: &[u8]) -> Result<(), Error> {
+  pub(crate) fn write_all(
+    &self,
+    stream: &mut (impl Write + AsRawFd),
+    mut body: &[u8],
+  ) -> Result<(), Error> {
     while !body.is_empty() {
       let written = self.retry(stream.as_raw_fd(), libc::POLLOUT, || stream.write(body))?;
       if written == 0 {
@@ -233,13 +273,17 @@ impl<'a> Operation<'a> {
     self.check()
   }
 
-  pub(crate) fn read(&self, stream: &mut UnixStream, buffer: &mut [u8]) -> Result<usize, Error> {
+  pub(crate) fn read(
+    &self,
+    stream: &mut (impl Read + AsRawFd),
+    buffer: &mut [u8],
+  ) -> Result<usize, Error> {
     self.retry(stream.as_raw_fd(), libc::POLLIN, || stream.read(buffer))
   }
 
   pub(crate) fn read_to_end(
     &self,
-    stream: &mut UnixStream,
+    stream: &mut (impl Read + AsRawFd),
     limit: usize,
   ) -> Result<Vec<u8>, Error> {
     let mut raw = Vec::new();
@@ -260,6 +304,7 @@ impl<'a> Operation<'a> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::os::fd::AsFd;
   use std::sync::mpsc;
 
   #[test]
@@ -270,7 +315,7 @@ mod tests {
     let (started, receiving) = mpsc::channel();
     let (finished, result) = mpsc::channel();
     let worker = std::thread::spawn(move || {
-      let operation = Operation::new(None, Cancellation::Lifetime(&lifetime));
+      let operation = Operation::new(None, Cancellation::Lifetime(lifetime.as_fd()));
       let mut first = [0];
       assert_eq!(operation.read(&mut server, &mut first).unwrap(), 1);
       started.send(()).unwrap();
@@ -286,5 +331,56 @@ mod tests {
       .unwrap_err();
     assert!(matches!(failure, Error::Io(error) if error.kind() == ErrorKind::ConnectionAborted));
     worker.join().unwrap();
+  }
+
+  fn pipe() -> (std::fs::File, std::fs::File) {
+    let mut fds = [-1; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    for fd in fds {
+      assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+        0
+      );
+      let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+      assert!(flags >= 0);
+      assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+      );
+    }
+    (reader, writer)
+  }
+
+  #[test]
+  fn pipe_lease_eof_cancels_an_incomplete_read() {
+    let (lifetime, completion) = pipe();
+    let (mut input, _writer) = pipe();
+    let (started, receiving) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+      let operation = Operation::new(None, Cancellation::Lifetime(lifetime.as_fd()));
+      started.send(()).unwrap();
+      operation.read(&mut input, &mut [0])
+    });
+    receiving.recv_timeout(Duration::from_secs(1)).unwrap();
+    drop(completion);
+    let result = worker.join().unwrap();
+    assert!(matches!(result, Err(Error::Io(error))
+      if error.kind() == ErrorKind::ConnectionAborted));
+  }
+
+  #[test]
+  fn full_pipe_write_cannot_outlive_its_absolute_deadline() {
+    let (_reader, mut writer) = pipe();
+    let chunk = [0; 4096];
+    while writer.write(&chunk).is_ok() {}
+    let start = Instant::now();
+    let operation = Operation::until(start + Duration::from_millis(40), Cancellation::None);
+    assert!(matches!(
+      operation.write_all(&mut writer, b"x"),
+      Err(Error::TimedOut)
+    ));
+    assert!(start.elapsed() < Duration::from_secs(1));
   }
 }

@@ -1,9 +1,9 @@
 use crate::cli::{parse_config, Config, ParseOutcome, TargetUrl};
 use crate::discovery;
 use crate::guardian::GuardedChild as ChildProcess;
-use crate::localapi::PublishedRoute;
-use crate::localapi::Session;
+use crate::localapi::{LocalApi, PublishError, PublishedRoute, Session};
 use crate::proxy::{Activity, Bridge};
+use crate::publisher;
 use crate::serve::{serve_command, RESERVED_FUNNEL_PORTS};
 use crate::session::{Acquisition, SessionLock};
 use crate::signal::Events;
@@ -134,10 +134,28 @@ struct CliRoute {
   retry_at: Option<Instant>,
 }
 
+/// Publication authority is selected once; read transport never grants a fallback.
+enum Publication<'a> {
+  Local(&'a LocalApi),
+  Delegated(&'a Path),
+  Cli(&'a Path),
+}
+
+impl<'a> Publication<'a> {
+  fn select(program: Option<&'a Path>, tailscale: &'a Tailscale) -> Self {
+    match (program, tailscale) {
+      (Some(program), _) => Self::Delegated(program),
+      (None, Tailscale::Local(api)) => Self::Local(api),
+      (None, Tailscale::Cli(cli)) => Self::Cli(cli),
+    }
+  }
+}
+
 /// Who keeps the Serve route alive.
 enum Route {
   /// tailscaled holds it for as long as this LocalAPI connection is open.
   Local(Session),
+  Delegated(publisher::Session),
   Cli(CliRoute),
 }
 
@@ -145,14 +163,16 @@ impl Route {
   fn fd(&self) -> RawFd {
     match self {
       Self::Local(session) => session.fd(),
+      Self::Delegated(session) => session.fd(),
       Self::Cli(_) => -1,
     }
   }
 
-  /// Drains a Local session's notifications; a CLI route has none.
+  /// Drains the confirmed session's liveness channel; a CLI route has none.
   fn drain(&mut self) -> bool {
     match self {
       Self::Local(session) => session.drain(),
+      Self::Delegated(session) => session.drain(),
       Self::Cli(_) => true,
     }
   }
@@ -161,10 +181,14 @@ impl Route {
 impl Route {
   /// Ends the route. The CLI's output is shown only if it never became
   /// ready: normal route announcements stay hidden.
-  fn stop(self, stderr: &mut dyn Write, ready: bool) {
+  fn stop(self, stderr: &mut dyn Write, ready: bool) -> Result<(), PublishError> {
     match self {
       // Closing the connection makes tailscaled delete the route.
-      Self::Local(session) => drop(session),
+      Self::Local(session) => {
+        drop(session);
+        Ok(())
+      }
+      Self::Delegated(session) => session.stop(stderr, ready),
       Self::Cli(mut route) => {
         if let Some(mut process) = route.process.take() {
           let output = process.stop();
@@ -172,6 +196,7 @@ impl Route {
             let _ = write!(stderr, "{output}");
           }
         }
+        Ok(())
       }
     }
   }
@@ -349,7 +374,7 @@ fn supervise(
   }
   let run = Run {
     events,
-    tailscale: &tailscale,
+    publication: Publication::select(c.publisher.as_deref(), &tailscale),
     dns_name: &node.dns_name,
     requested_port: c.port,
     config: &initial,
@@ -371,7 +396,7 @@ fn supervise(
   // A duplicate must not reuse URLs whose cleanup has begun.
   let _ = session.publish(&[]);
   // Stop the dev command first, then remove its route, as before.
-  let failure = match exit {
+  let mut failure = match exit {
     Exit::Signal(signal_number) => {
       terminate_child(&mut child_state, signal_number);
       Failure::plain(128 + signal_number)
@@ -397,8 +422,19 @@ fn supervise(
     hand_terminal(unsafe { libc::getpgrp() });
   }
   if let Some((route, ready)) = route {
-    route.stop(&mut std::io::stderr(), ready);
+    let cleanup = route.stop(&mut std::io::stderr(), ready);
     crate::registry::remove();
+    if let Err(error) = cleanup {
+      let message = format!("publisher cleanup failed: {error}");
+      if matches!(failure, Failure::Plain(0)) {
+        failure = Failure::error(message);
+        if let Err(error) = session.finish(failure.outcome()) {
+          let _ = writeln!(std::io::stderr(), "porthmeus: {error}");
+        }
+      } else {
+        let _ = writeln!(std::io::stderr(), "porthmeus: {message}");
+      }
+    }
   }
   match failure {
     Failure::Plain(0) => Ok(()),
@@ -409,7 +445,7 @@ fn supervise(
 /// One run's fixed parameters.
 struct Run<'a> {
   events: &'a Events,
-  tailscale: &'a Tailscale,
+  publication: Publication<'a>,
   /// The node's MagicDNS name: the host of every published authority.
   dns_name: &'a str,
   /// The HTTPS port `--https` asked for, or 0 to publish each port under its
@@ -456,18 +492,14 @@ impl Run<'_> {
       Err(exit) => return (exit, None),
     };
     let routes: Vec<PublishedRoute> = published.iter().map(|(route, _)| route.clone()).collect();
-    let route = match self.tailscale {
-      Tailscale::Local(api) => api
+    let route = match self.publication {
+      Publication::Delegated(program) => {
+        publisher::start(program, &routes, self.deadline, self.events).map(Route::Delegated)
+      }
+      Publication::Local(api) => api
         .open_route_until(&routes, self.deadline, self.events)
-        .map(Route::Local)
-        .map_err(|error| match error {
-          crate::localapi::PublishError::TimedOut => {
-            timed_out("Tailscale Serve publication timed out before readiness")
-          }
-          crate::localapi::PublishError::Interrupted(signal) => Exit::Signal(signal),
-          crate::localapi::PublishError::Failed(message) => failed(message),
-        }),
-      Tailscale::Cli(cli) => match routes.first() {
+        .map(Route::Local),
+      Publication::Cli(cli) => match routes.first() {
         Some(primary) => ServeProcess::start(
           cli,
           primary.https_port,
@@ -476,7 +508,7 @@ impl Run<'_> {
         )
         .map(|process| {
           Route::Cli(CliRoute {
-            cli: cli.clone(),
+            cli: cli.to_path_buf(),
             https_port: primary.https_port,
             bridge_url: primary.bridge_url.clone(),
             process: Some(process),
@@ -484,10 +516,25 @@ impl Run<'_> {
             retry_at: None,
           })
         })
-        .map_err(failed),
-        None => return (failed("no route to publish"), None),
+        .map_err(PublishError::Failed),
+        None => Err(PublishError::Failed("no route to publish".into())),
       },
-    };
+    }
+    .map_err(|error| match error {
+      PublishError::TimedOut => timed_out("Tailscale Serve publication timed out before readiness"),
+      PublishError::Interrupted(signal) => Exit::Signal(signal),
+      PublishError::Failed(message) => failed(message),
+    });
+    // Publication IO can outlast the command. Keep its actual exit provenance,
+    // rather than turning a child exit code into the publisher's timeout.
+    if let Some(exit) = self
+      .events
+      .peek_signal()
+      .map(Exit::Signal)
+      .or_else(|| child_exit_code(child_state).map(Exit::ChildExited))
+    {
+      return (exit, route.ok().map(|route| (route, false)));
+    }
     let mut route = match route {
       Ok(route) => route,
       Err(exit) => return (exit, None),
@@ -496,7 +543,7 @@ impl Run<'_> {
     if let Err(exit) = self.check_startup() {
       return (exit, Some((route, ready)));
     }
-    if matches!(route, Route::Local(_)) {
+    if matches!(route, Route::Local(_) | Route::Delegated(_)) {
       self.activity.start();
       let recorded: Vec<crate::registry::Route> = published
         .iter()
@@ -549,15 +596,17 @@ impl Run<'_> {
   }
 
   /// Plan only published routes: the primary, then owned helper listeners
-  /// when using LocalAPI. CLI Serve publishes the primary alone.
+  /// for confirmed publishers. CLI Serve publishes the primary alone.
   fn plan_routes(
     &self,
     target: &TargetUrl,
     child_state: &Option<ChildProcess>,
   ) -> Result<Vec<(PublishedRoute, TargetUrl)>, Exit> {
     let mut targets = vec![target.clone()];
-    if let (Tailscale::Local(_), Some(child)) = (self.tailscale, child_state) {
-      targets.extend(discovery::other_targets(child.pid, target.port));
+    if !matches!(self.publication, Publication::Cli(_)) {
+      if let Some(child) = child_state {
+        targets.extend(discovery::other_targets(child.pid, target.port));
+      }
     }
     let mut taken = BTreeSet::new();
     let mut published = Vec::new();
@@ -624,7 +673,7 @@ impl Run<'_> {
     }
   }
 
-  /// Sleeps in poll(2) on the signal pipe and the LocalAPI session: every
+  /// Sleeps in poll(2) on the signal pipe and route session: every
   /// wakeup is real work. Bridge workers accept connections on their own.
   fn supervise(
     &self,
@@ -656,7 +705,7 @@ impl Run<'_> {
         );
       }
       let timeout = match route {
-        Route::Local(_) => None,
+        Route::Local(_) | Route::Delegated(_) => None,
         Route::Cli(cli) => match cli.step(stdout, self, target, ready) {
           Ok(timeout) => timeout,
           Err(exit) => return exit,

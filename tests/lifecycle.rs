@@ -2448,3 +2448,668 @@ fn dashboard_visible_text(frame: &str) -> String {
   }
   visible
 }
+
+impl Fixture {
+  fn delegated(
+    &self,
+    mut command: Command,
+    mode: &str,
+  ) -> (Command, std::os::unix::net::UnixListener) {
+    let launcher = self.directory.join("private-publisher");
+    let executable = std::env::current_exe().expect("publisher fixture executable");
+    let executable = executable
+      .to_str()
+      .expect("fixture path")
+      .replace('\'', "'\\''");
+    let script = format!(
+      "#!{}\n[ \"$#\" -eq 0 ] || exit 91\nexec 3>&1\n\
+       exec '{executable}' --exact delegated_publisher_fixture --nocapture 1>&2\n",
+      fixture_shell().display()
+    );
+    fs::write(&launcher, script).expect("private publisher launcher");
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700))
+      .expect("executable private publisher");
+    let gate = self.directory.join("publisher-gate.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&gate).expect("publisher gate");
+    listener
+      .set_nonblocking(true)
+      .expect("bounded publisher acceptance");
+    command
+      .env("PORTHMEUS_PUBLISHER", launcher)
+      .env("PORTHMEUS_PUBLISHER_FIXTURE", &self.directory)
+      .env("PORTHMEUS_PUBLISHER_MODE", mode)
+      .env("PORTHMEUS_PUBLISHER_GATE", gate);
+    (command, listener)
+  }
+
+  fn delegated_app(&self) -> Command {
+    let mut command = self.api(&[]);
+    command
+      .arg("--tailscale-cli")
+      .arg(self.directory.join("tailscale"))
+      .args(["--idle-timeout", "0"])
+      .arg(std::env::current_exe().expect("app fixture executable"))
+      .args(["--exact", "delegated_app_fixture", "--nocapture"])
+      .env("PORTHMEUS_DELEGATED_APP", &self.directory);
+    command
+  }
+
+  fn delegated_request(&self) -> serde_json::Value {
+    serde_json::from_slice(
+      &fs::read(self.directory.join("publisher.request")).expect("publisher request"),
+    )
+    .expect("publisher request JSON")
+  }
+
+  fn assert_delegated_clean(&self, owned: bool) {
+    wait_until(|| self.directory.join("publisher.closed").exists());
+    wait_until(|| !running(read_pid(&self.directory.join("publisher.pid"))));
+    self.assert_clean(owned);
+    assert!(
+      !self.directory.join("serve.pid").exists(),
+      "delegated publication never falls back to CLI Serve"
+    );
+    for route in self.delegated_request()["routes"]
+      .as_array()
+      .expect("routes")
+    {
+      let port = route["bridge_port"].as_u64().expect("bridge port") as u16;
+      wait_until(|| TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+    assert!(
+      running(self.backend.child.id()),
+      "external backend is never owned"
+    );
+    let mut backend = TcpStream::connect(("127.0.0.1", self.port)).expect("external listener");
+    backend
+      .write_all(b"GET / HTTP/1.0\r\n\r\n")
+      .expect("external request");
+    let mut response = String::new();
+    backend
+      .read_to_string(&mut response)
+      .expect("external response");
+    assert!(response.ends_with("\r\n\r\nok"), "{response}");
+  }
+}
+
+struct PublisherFixtureLease(PathBuf);
+
+impl Drop for PublisherFixtureLease {
+  fn drop(&mut self) {
+    for name in ["route.ready", "route.json"] {
+      let _ = fs::remove_file(self.0.join(name));
+    }
+    let _ = fs::write(self.0.join("publisher.closed"), b"lease ended");
+  }
+}
+
+#[test]
+fn delegated_publisher_fixture() {
+  use std::os::fd::FromRawFd;
+
+  let Some(directory) = std::env::var_os("PORTHMEUS_PUBLISHER_FIXTURE") else {
+    return;
+  };
+  let directory = PathBuf::from(directory);
+  let _lease = PublisherFixtureLease(directory.clone());
+  fs::write(
+    directory.join("publisher.pid"),
+    std::process::id().to_string(),
+  )
+  .expect("publisher identity");
+  let mut input = BufReader::new(std::io::stdin());
+  let mut frame = String::new();
+  input
+    .read_line(&mut frame)
+    .expect("first stdin request frame");
+  assert!(
+    frame.len() <= 65536 && frame.ends_with('\n'),
+    "bounded complete frame"
+  );
+  let request: serde_json::Value = serde_json::from_str(&frame).expect("request JSON");
+  let object = request.as_object().expect("request object");
+  assert_eq!(
+    object.keys().map(String::as_str).collect::<Vec<_>>(),
+    ["dns_name", "routes", "timeout_ms", "version"]
+  );
+  assert_eq!(request["version"], 1);
+  assert_eq!(request["dns_name"], "fixture.ts.net");
+  assert!((1..=30000).contains(&request["timeout_ms"].as_u64().expect("bounded budget")));
+  let routes = request["routes"].as_array().expect("route batch");
+  assert!((1..=64).contains(&routes.len()));
+  let mut web = serde_json::Map::new();
+  for route in routes {
+    assert_eq!(
+      route
+        .as_object()
+        .expect("route object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>(),
+      ["bridge_port", "https_port"]
+    );
+    let https = route["https_port"].as_u64().expect("numeric HTTPS port");
+    let bridge = route["bridge_port"].as_u64().expect("numeric bridge port");
+    assert!((1..=65535).contains(&https) && ![443, 8443, 10000].contains(&https));
+    assert!((1..=65535).contains(&bridge));
+    assert!(
+      web
+        .insert(
+          format!("fixture.ts.net:{https}"),
+          serde_json::json!({"Handlers": {"/": {"Proxy": format!("http://127.0.0.1:{bridge}")}}})
+        )
+        .is_none(),
+      "unique HTTPS route"
+    );
+  }
+  fs::write(directory.join("publisher.request"), &frame).expect("captured request");
+  let mut gate = std::os::unix::net::UnixStream::connect(
+    std::env::var_os("PORTHMEUS_PUBLISHER_GATE").expect("publisher gate path"),
+  )
+  .expect("publisher test gate");
+  gate
+    .write_all(b"r")
+    .expect("request accepted acknowledgment");
+  // The launcher gives protocol stdout its own descriptor so libtest diagnostics cannot
+  // accidentally become a successful publisher response.
+  let mut output = unsafe { fs::File::from_raw_fd(3) };
+  match std::env::var("PORTHMEUS_PUBLISHER_MODE")
+    .expect("publisher behavior")
+    .as_str()
+  {
+    mode @ ("ready" | "cleanup_failed") => {
+      assert_eq!(read_gate_byte(&mut gate), b'a');
+      let config = serde_json::json!({"Foreground": {"fixture": {"Web": web}}});
+      fs::write(
+        directory.join("route.json"),
+        serde_json::to_vec(&config).expect("config JSON"),
+      )
+      .expect("leased route state");
+      fs::write(directory.join("route.ready"), b"committed").expect("commit route");
+      output
+        .write_all(b"{\"status\":\"ready\"}\n")
+        .expect("publisher ready");
+      output.flush().expect("flush ready");
+      let mut polls = [
+        libc::pollfd {
+          fd: input.get_ref().as_raw_fd(),
+          events: libc::POLLIN,
+          revents: 0,
+        },
+        libc::pollfd {
+          fd: gate.as_raw_fd(),
+          events: libc::POLLIN,
+          revents: 0,
+        },
+      ];
+      assert!(unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as _, -1) } > 0);
+      if polls[1].revents != 0 {
+        assert_eq!(read_gate_byte(&mut gate), b'x', "simulated publisher crash");
+      } else {
+        assert_eq!(
+          input.read(&mut [0]).expect("read lifetime lease"),
+          0,
+          "stdin EOF"
+        );
+        fs::write(directory.join("publisher.eof"), b"closed").expect("lease EOF evidence");
+        if mode == "cleanup_failed" {
+          eprintln!("publisher-cleanup-failed: release rejected");
+          drop(_lease);
+          std::process::exit(23);
+        }
+      }
+    }
+    "denied" => {
+      eprintln!("publisher-denied: administrator has not granted this account publication");
+    }
+    "failed" => {
+      output
+        .write_all(b"{\"status\":\"failed\",\"message\":\"protected-route-denial\"}\n")
+        .expect("typed publication failure");
+    }
+    "timed_out" => {
+      output
+        .write_all(b"{\"status\":\"timed_out\"}\n")
+        .expect("typed timeout");
+    }
+    "malformed" => {
+      output
+        .write_all(b"{\"status\":\"ready\",\"unexpected\":true}\n")
+        .expect("invalid response");
+    }
+    "oversized" => {
+      let _ = output.write_all(&vec![b'x'; 70000]);
+      let _ = output.write_all(b"\n");
+    }
+    "crash" => {
+      drop(_lease);
+      std::process::exit(19);
+    }
+    "blocked" => {
+      assert_eq!(input.read(&mut [0]).expect("blocked helper lease"), 0);
+    }
+    "drip" => {
+      let mut poll = libc::pollfd {
+        fd: input.get_ref().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+      };
+      loop {
+        let count = unsafe { libc::poll(&mut poll, 1, 20) };
+        assert!(count >= 0, "poll dripping helper lease");
+        if count > 0 {
+          assert_eq!(input.read(&mut [0]).expect("dripping helper lease"), 0);
+          break;
+        }
+        if output.write_all(b" ").is_err() {
+          break;
+        }
+      }
+    }
+    mode => panic!("unknown publisher fixture behavior: {mode}"),
+  }
+}
+
+#[test]
+fn delegated_app_fixture() {
+  let Some(directory) = std::env::var_os("PORTHMEUS_DELEGATED_APP") else {
+    return;
+  };
+  let directory = PathBuf::from(directory);
+  let primary = TcpListener::bind("127.0.0.1:0").expect("owned primary");
+  let helper = TcpListener::bind("127.0.0.1:0").expect("owned helper");
+  let state = serde_json::json!({
+    "primary": primary.local_addr().expect("primary address").port(),
+    "helper": helper.local_addr().expect("helper address").port(),
+    "uid": unsafe { libc::geteuid() },
+    "pid": std::process::id(),
+    "cwd": std::env::current_dir().expect("app cwd"),
+    "argv": std::env::args().collect::<Vec<_>>(),
+  });
+  fs::write(
+    directory.join("app.json"),
+    serde_json::to_vec(&state).expect("app state JSON"),
+  )
+  .expect("app identity");
+  for (listener, status) in [(primary, "200 OK"), (helper, "401 Unauthorized")] {
+    std::thread::spawn(move || {
+      for incoming in listener.incoming() {
+        let mut stream = incoming.expect("owned request");
+        let mut byte = [0];
+        let mut headers = Vec::new();
+        while stream.read_exact(&mut byte).is_ok() {
+          headers.push(byte[0]);
+          if headers.ends_with(b"\r\n\r\n") {
+            break;
+          }
+        }
+        let _ = write!(stream, "HTTP/1.0 {status}\r\nContent-Length: 2\r\n\r\nok");
+      }
+    });
+  }
+  if let Some(path) = std::env::var_os("PORTHMEUS_CHILD_GATE") {
+    let mut gate = std::os::unix::net::UnixStream::connect(path).expect("app exit gate");
+    gate.write_all(b"r").expect("app ready acknowledgment");
+    let code = read_gate_byte(&mut gate);
+    eprintln!("child-exit-{code}");
+    std::process::exit(i32::from(code));
+  }
+  loop {
+    std::thread::park();
+  }
+}
+
+#[test]
+fn delegated_primary_and_helpers_are_unpublished_until_ack_and_keep_user_identity() {
+  let fixture = Fixture::new();
+  let unrelated = TcpListener::bind("127.0.0.1:0").expect("unrelated listener");
+  let command = fixture.delegated_app();
+  let expected: Vec<_> = command
+    .get_args()
+    .map(|arg| arg.to_string_lossy().into_owned())
+    .collect();
+  let (command, gate) = fixture.delegated(command, "ready");
+  let mut foreground = Process::start(command);
+  let mut publisher = accept_child(&gate);
+  let listed = json_output(fixture.api(&["list", "--json"]), 0);
+  let pending = &listed["sessions"][0];
+  assert!(pending["primary_route"].is_null());
+  assert_eq!(pending["helper_routes"], serde_json::json!([]));
+  assert!(!foreground.output().contains("Porthmeus URL:"));
+  assert!(!fixture.directory.join("route.ready").exists());
+  let managed = ManagedSession::remember(&fixture, pending);
+  let app: serde_json::Value =
+    serde_json::from_slice(&fs::read(fixture.directory.join("app.json")).expect("app identity"))
+      .expect("app JSON");
+  assert_eq!(
+    app["uid"],
+    unsafe { libc::geteuid() },
+    "dev command keeps caller account"
+  );
+  assert_eq!(
+    app["cwd"],
+    serde_json::json!(fixture.directory.canonicalize().expect("cwd"))
+  );
+  let first = expected
+    .iter()
+    .position(|arg| arg == app["argv"][0].as_str().expect("argv0"))
+    .expect("declared executable");
+  assert_eq!(app["argv"], serde_json::json!(&expected[first..]));
+  assert_eq!(pending["command"], app["argv"]);
+  publisher
+    .write_all(b"a")
+    .expect("grant publication acknowledgment");
+  let url = foreground.ready();
+  let listed = json_output(fixture.api(&["list", "--json"]), 0);
+  let session = &listed["sessions"][0];
+  assert_eq!(session["primary_route"]["url"], url);
+  assert_eq!(session["primary_route"]["local_port"], app["primary"]);
+  assert_eq!(session["helper_routes"][0]["local_port"], app["helper"]);
+  assert_eq!(
+    session["helper_routes"].as_array().expect("helpers").len(),
+    1
+  );
+  let request = fixture.delegated_request();
+  let routes = request["routes"].as_array().expect("route batch");
+  assert_eq!(routes.len(), 2, "one atomic primary/helper publication");
+  for (route, local) in routes
+    .iter()
+    .zip([&session["primary_route"], &session["helper_routes"][0]])
+  {
+    let https = route["https_port"].as_u64().expect("HTTPS port");
+    assert_eq!(local["url"], format!("https://fixture.ts.net:{https}/"));
+    let bridge = route["bridge_port"].as_u64().expect("bridge port") as u16;
+    let mut stream = TcpStream::connect(("127.0.0.1", bridge)).expect("published bridge");
+    write!(
+      stream,
+      "GET / HTTP/1.0\r\nHost: fixture.ts.net:{https}\r\n\r\n"
+    )
+    .expect("bridge HTTP request");
+    let mut response = String::new();
+    stream
+      .read_to_string(&mut response)
+      .expect("bridge response");
+    assert!(response.ends_with("\r\n\r\nok"), "{response}");
+  }
+  json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+  assert_eq!(foreground.wait().code(), Some(128 + libc::SIGTERM));
+  fixture.assert_delegated_clean(false);
+  wait_until(|| !running(app["pid"].as_u64().expect("owned PID") as u32));
+  assert!(
+    fixture.directory.join("publisher.eof").exists(),
+    "stop closes stdio lease"
+  );
+  assert!(TcpStream::connect(unrelated.local_addr().expect("unrelated address")).is_ok());
+}
+
+#[test]
+fn delegated_detached_start_inherits_launcher_and_reuses_exact_session() {
+  let fixture = Fixture::new();
+  let (command, gate) = fixture.delegated(fixture.detached(true), "ready");
+  let mut launcher = Process::start(command);
+  let mut publisher = accept_child(&gate);
+  publisher.write_all(b"a").expect("publisher ready");
+  let started = launcher.json(0);
+  let managed = ManagedSession::remember(&fixture, &started["session"]);
+  assert_eq!(started["schema_version"], 1);
+  assert_eq!(started["reused"], false);
+  assert_eq!(
+    started["session"]["primary_route"]["local_port"],
+    fixture.port
+  );
+  assert_eq!(started["session"]["helper_routes"], serde_json::json!([]));
+  let mut duplicate = fixture.detached(true);
+  duplicate.env(
+    "PORTHMEUS_PUBLISHER",
+    fixture.directory.join("private-publisher"),
+  );
+  let reused = json_output(duplicate, 0);
+  assert_eq!(reused["reused"], true);
+  assert_eq!(reused["session"]["session_id"], managed.id);
+  assert_eq!(
+    fs::read_to_string(fixture.directory.join("launches")).expect("one launch"),
+    "launch\n"
+  );
+  json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+  fixture.assert_delegated_clean(true);
+  assert!(fixture.directory.join("publisher.eof").exists());
+}
+
+#[test]
+fn delegated_rejected_or_broken_helpers_never_fallback_or_leave_owned_children() {
+  for (mode, diagnostic) in [
+    ("denied", Some("publisher-denied")),
+    ("failed", Some("protected-route-denial")),
+    ("malformed", None),
+    ("oversized", None),
+    ("crash", None),
+  ] {
+    let fixture = Fixture::new();
+    let foreground = fixture.command("0", true);
+    let mut command = fixture.api(&["start", "--json", "--timeout", "2s"]);
+    command.args(foreground.get_args());
+    let (command, gate) = fixture.delegated(command, mode);
+    let mut launcher = Process::start(command);
+    let _publisher = accept_child(&gate);
+    let failed = launcher.json(1);
+    assert_eq!(
+      failed["error"]["code"], "startup_failed",
+      "{mode}: {failed}"
+    );
+    assert!(failed.get("session").is_none(), "{mode}: {failed}");
+    if let Some(diagnostic) = diagnostic {
+      assert!(
+        failed["error"]["logs"]
+          .as_str()
+          .expect("captured launcher diagnostics")
+          .contains(diagnostic),
+        "{mode}: {failed}"
+      );
+    }
+    fixture.assert_delegated_clean(true);
+    assert_eq!(
+      json_output(fixture.api(&["list", "--json"]), 0)["sessions"],
+      serde_json::json!([])
+    );
+  }
+}
+
+#[test]
+fn delegated_helper_deadlines_are_absolute_even_when_output_drips() {
+  for mode in ["blocked", "drip", "timed_out"] {
+    let fixture = Fixture::new();
+    let foreground = fixture.command("0", true);
+    let mut command = fixture.api(&["start", "--json", "--timeout", "0.5s"]);
+    command.args(foreground.get_args());
+    let (command, gate) = fixture.delegated(command, mode);
+    let started = Instant::now();
+    let mut launcher = Process::start(command);
+    let _publisher = accept_child(&gate);
+    let failed = launcher.json(4);
+    assert_eq!(
+      failed["error"]["code"], "startup_timeout",
+      "{mode}: {failed}"
+    );
+    assert!(failed.get("session").is_none(), "{mode}: {failed}");
+    assert!(
+      started.elapsed() < LIMIT,
+      "{mode}: helper exceeded existing fixture bound"
+    );
+    fixture.assert_delegated_clean(true);
+  }
+}
+
+#[test]
+fn delegated_idle_and_hard_kill_release_only_owned_processes_and_routes() {
+  for (owned, hard_kill) in [(false, false), (false, true), (true, false), (true, true)] {
+    let fixture = Fixture::new();
+    let unrelated = TcpListener::bind("127.0.0.1:0").expect("unrelated listener");
+    let (command, gate) = fixture.delegated(
+      fixture.command(if hard_kill { "0" } else { "0.4s" }, owned),
+      "ready",
+    );
+    let mut process = Process::start(command);
+    let mut publisher = accept_child(&gate);
+    publisher.write_all(b"a").expect("publisher ready");
+    process.ready();
+    if hard_kill {
+      process
+        .child
+        .kill()
+        .expect("hard kill delegated supervisor");
+    }
+    let status = process.wait();
+    if !hard_kill {
+      assert!(status.success());
+    }
+    fixture.prune_registry();
+    fixture.assert_delegated_clean(owned);
+    assert!(
+      fixture.directory.join("publisher.eof").exists(),
+      "lease ends even after SIGKILL"
+    );
+    assert!(TcpStream::connect(unrelated.local_addr().expect("unrelated address")).is_ok());
+  }
+}
+
+#[test]
+fn delegated_ready_helper_exit_stops_owned_command_without_republication() {
+  let fixture = Fixture::new();
+  let (command, gate) = fixture.delegated(fixture.command("0", true), "ready");
+  let mut process = Process::start(command);
+  let mut publisher = accept_child(&gate);
+  publisher.write_all(b"a").expect("publisher ready");
+  process.ready();
+  publisher
+    .write_all(b"x")
+    .expect("terminate acknowledged helper");
+  assert_eq!(process.wait().code(), Some(1));
+  fixture.assert_delegated_clean(true);
+  assert!(process
+    .finished_output()
+    .contains("Tailscale ended the Serve session"));
+}
+
+#[test]
+fn delegated_child_exit_four_is_not_reclassified_as_helper_timeout() {
+  let fixture = Fixture::new();
+  let mut command = fixture.api(&["start", "--json", "--timeout", "0.5s", "--tailscale-cli"]);
+  command
+    .arg(fixture.directory.join("tailscale"))
+    .args(["--target", &format!("http://127.0.0.1:{}", fixture.port)]);
+  let child_gate = fixture.child_gate(&mut command);
+  let (command, publisher_gate) = fixture.delegated(command, "blocked");
+  let mut launcher = Process::start(command);
+  let mut child = accept_child(&child_gate);
+  let _publisher = accept_child(&publisher_gate);
+  child
+    .write_all(&[4])
+    .expect("release original child failure");
+  let failed = launcher.json(1);
+  assert_eq!(failed["error"]["code"], "startup_failed");
+  assert!(failed["error"]["logs"]
+    .as_str()
+    .expect("child logs")
+    .contains("child-exit-4"));
+  fixture.assert_delegated_clean(false);
+}
+
+#[test]
+fn delegated_signal_during_startup_keeps_signal_provenance_and_closes_lease() {
+  let fixture = Fixture::new();
+  let (command, gate) = fixture.delegated(fixture.command("0", true), "blocked");
+  let mut process = Process::start(command);
+  let _publisher = accept_child(&gate);
+  assert_eq!(
+    unsafe { libc::kill(process.child.id() as libc::pid_t, libc::SIGINT) },
+    0
+  );
+  assert_eq!(process.wait().code(), Some(128 + libc::SIGINT));
+  fixture.assert_delegated_clean(true);
+  assert!(!process.finished_output().contains("Porthmeus URL:"));
+}
+
+#[test]
+fn actual_publisher_version_is_safe_and_nonroot_operation_refuses_before_input() {
+  use std::os::unix::process::CommandExt;
+
+  let fixture = Fixture::new();
+  let binary = env!("CARGO_BIN_EXE_porthmeus-publisher");
+  let version = Command::new(binary)
+    .arg("--version")
+    .output()
+    .expect("publisher version");
+  assert!(version.status.success());
+  assert_eq!(
+    String::from_utf8(version.stdout).expect("version UTF-8"),
+    format!("{}\n", env!("CARGO_PKG_VERSION"))
+  );
+  let mut command = Command::new(binary);
+  command.current_dir(&fixture.directory);
+  let entries = || {
+    let mut names: Vec<_> = fs::read_dir(&fixture.directory)
+      .expect("fixture directory")
+      .map(|entry| entry.expect("directory entry").file_name())
+      .collect();
+    names.sort();
+    names
+  };
+  if unsafe { libc::geteuid() } == 0 {
+    let executable = fixture.directory.join("nonroot-publisher");
+    fs::copy(binary, &executable).expect("nonroot-accessible publisher executable");
+    fs::set_permissions(&fixture.directory, fs::Permissions::from_mode(0o755))
+      .expect("nonroot fixture traversal");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+      .expect("nonroot executable permissions");
+    command = Command::new(executable);
+    command
+      .current_dir(&fixture.directory)
+      .uid(65534)
+      .gid(65534);
+  }
+  let before = entries();
+  let output = command
+    .stdin(Stdio::null())
+    .output()
+    .expect("nonroot publisher entry");
+  assert_eq!(output.status.code(), Some(1));
+  assert!(
+    output.stdout.is_empty(),
+    "nonroot operation cannot report publication"
+  );
+  assert!(
+    String::from_utf8_lossy(&output.stderr).contains("root"),
+    "{output:?}"
+  );
+  assert_eq!(entries(), before, "nonroot operation creates no user state");
+}
+
+#[test]
+fn delegated_helper_cleanup_failure_turns_successful_child_exit_into_operational_failure() {
+  let fixture = Fixture::new();
+  let mut command = fixture.command("0", false);
+  let child_gate = fixture.child_gate(&mut command);
+  let (command, publisher_gate) = fixture.delegated(command, "cleanup_failed");
+  let mut process = Process::start(command);
+  let mut child = accept_child(&child_gate);
+  let mut publisher = accept_child(&publisher_gate);
+  publisher
+    .write_all(b"a")
+    .expect("publisher readiness acknowledgment");
+  process.ready();
+  child
+    .write_all(&[0])
+    .expect("successful development command exit");
+  assert_eq!(process.wait().code(), Some(1));
+  fixture.assert_delegated_clean(false);
+  assert!(
+    fixture.directory.join("publisher.eof").exists(),
+    "helper fails only after the parent releases its lease"
+  );
+  let output = process.finished_output();
+  assert!(output.contains("publisher cleanup failed"), "{output}");
+  assert!(
+    output.contains("publisher-cleanup-failed: release rejected"),
+    "{output}"
+  );
+}

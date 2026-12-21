@@ -289,7 +289,7 @@ impl Owner {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
           };
-          let operation = Operation::new(None, Cancellation::Lifetime(&lifetime));
+          let operation = Operation::new(None, Cancellation::Lifetime(lifetime.as_fd()));
           if stream.set_nonblocking(true).is_err() {
             continue;
           }
@@ -1561,7 +1561,7 @@ mod tests {
     let worker = std::thread::spawn(move || {
       let mut stream = accept(listener).unwrap();
       accepted.send(()).unwrap();
-      let operation = Operation::new(None, Cancellation::Lifetime(&lifetime));
+      let operation = Operation::new(None, Cancellation::Lifetime(lifetime.as_fd()));
       let failure = operation
         .read_to_end(&mut stream, REQUEST_LIMIT)
         .unwrap_err();
