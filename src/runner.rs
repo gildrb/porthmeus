@@ -410,14 +410,6 @@ impl Run<'_> {
             Ok(route) => route,
             Err(error) => return (failed(error), None),
         };
-        if let Route::Local(session) = &route {
-            for dropped in session.dropped_routes().unwrap_or_default() {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "porthmeus: left out the Serve route only root may set ({dropped}); the service that owns it must restore it"
-                );
-            }
-        }
         let mut ready = false;
         if matches!(route, Route::Local(_)) {
             self.activity.start();

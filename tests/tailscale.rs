@@ -89,3 +89,34 @@ fn background_routes_are_not_owned() {
     let config = parse_serve_config(document).expect("parses");
     assert!(!config.owns_route("node.ts.net:9119", "http://127.0.0.1:4567"));
 }
+
+#[test]
+fn root_owned_paths_and_unix_routes_reserve_their_ports() {
+    let config = parse_serve_config(
+        r#"{
+            "TCP": { "7297": { "TCPForward": "unix:/run/rex/serve.sock" } },
+            "Web": {
+                "node.ts.net:9000": { "Handlers": { "/": { "Path": "/srv/files" } } }
+            },
+            "Foreground": {
+                "root-owner": {
+                    "TCP": { "9443": { "HTTPS": true } },
+                    "Web": {
+                        "node.ts.net:9443": { "Handlers": { "/": { "Proxy": "unix:/run/root.sock" } } }
+                    }
+                }
+            }
+        }"#,
+    )
+    .expect("root-owned Serve config");
+    for port in [7297, 9000, 9443] {
+        assert!(
+            config.uses_port(port),
+            "existing route reserves port {port}"
+        );
+        assert!(
+            !config.owns_route(&format!("node.ts.net:{port}"), "http://127.0.0.1:4567"),
+            "a root-owned route is not Porthmeus's route"
+        );
+    }
+}
