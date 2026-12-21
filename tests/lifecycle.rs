@@ -1934,6 +1934,12 @@ impl DashboardPty {
     let original = Self::mode(&slave);
     assert_ne!(original.c_lflag & libc::ICANON, 0, "PTY starts canonical");
     assert_ne!(original.c_lflag & libc::ECHO, 0, "PTY starts with echo");
+    assert_ne!(original.c_lflag & libc::ISIG, 0, "PTY starts with signals");
+    assert_ne!(
+      original.c_lflag & libc::IEXTEN,
+      0,
+      "PTY starts with extensions"
+    );
     let child = fixture
       .api(&["dashboard"])
       .stdin(Stdio::from(slave.try_clone().expect("PTY input")))
@@ -1950,7 +1956,15 @@ impl DashboardPty {
     };
     terminal.expect_text("\x1b[?1049h\x1b[?25l");
     let raw = Self::mode(&terminal.slave);
-    assert_eq!(raw.c_lflag & (libc::ICANON | libc::ECHO), 0);
+    assert_eq!(raw.c_lflag & (libc::ICANON | libc::ECHO | libc::IEXTEN), 0);
+    assert_eq!(
+      raw.c_lflag & libc::ISIG,
+      terminal.original.c_lflag & libc::ISIG,
+      "dashboard retains terminal signals"
+    );
+    assert_eq!(raw.c_iflag & (libc::IXON | libc::ICRNL), 0);
+    assert_eq!(raw.c_cc[libc::VMIN], 1);
+    assert_eq!(raw.c_cc[libc::VTIME], 0);
     terminal
   }
 
@@ -2105,13 +2119,28 @@ impl DashboardPty {
       restored.c_cflag, self.original.c_cflag,
       "control flags restored"
     );
-    assert_eq!(
-      restored.c_lflag, self.original.c_lflag,
-      "local flags restored"
-    );
+    // XNU sets PENDIN when TCSANOW re-enables ICANON, even with no queued input.
+    // This is kernel reinput state, not an application mode flag left unrestored.
+    // No further input or slave reads consume it before this fixture's snapshot.
+    // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/tty.c#L1359-L1392
+    #[cfg(target_os = "macos")]
+    let expected_local = self.original.c_lflag | libc::PENDIN;
+    #[cfg(not(target_os = "macos"))]
+    let expected_local = self.original.c_lflag;
+    assert_eq!(restored.c_lflag, expected_local, "local flags restored");
     assert_eq!(
       restored.c_cc, self.original.c_cc,
       "control characters restored"
+    );
+    assert_eq!(
+      unsafe { libc::cfgetispeed(&restored) },
+      unsafe { libc::cfgetispeed(&self.original) },
+      "input speed restored"
+    );
+    assert_eq!(
+      unsafe { libc::cfgetospeed(&restored) },
+      unsafe { libc::cfgetospeed(&self.original) },
+      "output speed restored"
     );
   }
 
