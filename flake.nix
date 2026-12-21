@@ -38,6 +38,16 @@
 
       checks = forAllSystems (system: {
         default = self.packages.${system}.default;
+        publisher-module =
+          let
+            pkgs = nixpkgs.legacyPackages.${system};
+            valid = import ./nix/publisher-eval.nix {
+              inherit self pkgs;
+              inherit (nixpkgs) lib;
+            };
+          in
+          assert valid;
+          pkgs.runCommand "porthmeus-publisher-module-eval" { } ''touch "$out"'';
       });
 
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt-tree);
@@ -49,12 +59,26 @@
       };
 
       nixosModules.default =
-        { pkgs, ... }:
+        { config, pkgs, ... }:
         {
-          environment.systemPackages = [ self.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+          imports = [
+            (import ./nix/module.nix {
+              package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+              sudo = "${config.security.wrapperDir}/sudo";
+            })
+          ];
         };
 
-      darwinModules.default = self.nixosModules.default;
+      darwinModules.default =
+        { pkgs, ... }:
+        {
+          imports = [
+            (import ./nix/module.nix {
+              package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+              sudo = "/usr/bin/sudo";
+            })
+          ];
+        };
 
       homeManagerModules.default =
         { pkgs, ... }:

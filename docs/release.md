@@ -24,7 +24,9 @@ git push origin porthmeus-vX.Y.Z
   and the tag's match with `Cargo.toml`;
 - creates a draft from the tag's annotation, or resumes the existing draft on a rerun; an already-published release is never replaced;
 - runs tests and builds natively on Linux x64/arm64 and macOS x64/arm64;
-- checks each binary's version and uploads four `porthmeus-X.Y.Z-{linux-x64,linux-arm64,darwin-arm64,darwin-x64}.tar.gz` archives, each containing `porthmeus` and the `p` symlink;
+- checks both binaries' versions and uploads four
+  `porthmeus-X.Y.Z-{linux-x64,linux-arm64,darwin-arm64,darwin-x64}.tar.gz` archives, each containing
+  `porthmeus`, `porthmeus-publisher`, and the `p` symlink; neither binary may be set-ID;
 - publishes latest only after all four archives, `SHA256SUMS`, and `install.sh` are attached.
 
 `https://porthmeus.com/install` redirects to `releases/latest/download/install.sh`.

@@ -30,6 +30,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: sh scripts/check-style.sh
+      - run: sh scripts/test-install.sh
       - run: cargo clippy --all-targets --locked -- -D warnings
       - id: version
         run: |
@@ -97,15 +98,21 @@ jobs:
         run: |
           stage="$RUNNER_TEMP/stage"
           mkdir -p "$stage"
-          cp target/release/porthmeus "$stage/"
+          cp target/release/porthmeus target/release/porthmeus-publisher "$stage/"
           ln -s porthmeus "$stage/p"
-          reported="$("$stage/porthmeus" --version)"
-          if [ "$reported" != "$VERSION" ]; then
-            echo "binary reports $reported, expected $VERSION" >&2
-            exit 1
-          fi
+          for name in porthmeus porthmeus-publisher; do
+            reported="$("$stage/$name" --version)"
+            if [ "$reported" != "$VERSION" ]; then
+              echo "$name reports $reported, expected $VERSION" >&2
+              exit 1
+            fi
+            if [ -u "$stage/$name" ] || [ -g "$stage/$name" ]; then
+              echo "$name must not be set-ID" >&2
+              exit 1
+            fi
+          done
           archive="porthmeus-${VERSION}-${{ matrix.platform }}.tar.gz"
-          tar -czf "$archive" -C "$stage" porthmeus p
+          tar -czf "$archive" -C "$stage" porthmeus p porthmeus-publisher
           gh release upload "$GITHUB_REF_NAME" "$archive" --repo "$GITHUB_REPOSITORY" --clobber
 
   publish:

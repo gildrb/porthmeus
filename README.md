@@ -8,8 +8,14 @@ Porthmeus runs a development command, discovers its loopback HTTP server, and pu
 curl -fsSL https://porthmeus.com/install | sh
 ```
 
-- Linux and macOS, x64 and arm64. Installs `porthmeus` and its `p` alias in `~/.local/bin`, without sudo. Downloads are checked against the release's `SHA256SUMS`; rerunning updates. Pin with `curl -fsSL https://porthmeus.com/install | sh -s -- 0.6.0`.
-- One native Rust binary; no language runtime. Tailscale is required separately.
+- Linux and macOS, x64 and arm64. Installs `porthmeus`, its `p` alias, and
+  `porthmeus-publisher` in `~/.local/bin`, without sudo. Only historical releases 0.4.0, 0.4.2,
+  0.4.3 and 0.5.0 use the publisher-free format; other releases require both binaries. Downloads
+  are checked against the release's `SHA256SUMS`; all required binaries must pass validation
+  before replacements. Rerunning updates. Pin with
+  `curl -fsSL https://porthmeus.com/install | sh -s -- 0.6.0`.
+- Native Rust binaries; no language runtime. Tailscale is required separately. Installing the
+  publisher does not grant it root access.
 - Nix: `nix profile install github:gildrb/porthmeus/porthmeus-v0.6.0`. Declarative configurations can pin that flake input and import its `nixosModules.default`, `darwinModules.default`, or `homeManagerModules.default`; `overlays.default` is also exported.
 - Source: `cargo install --path .` (Rust 1.80+) or `nix build`.
 
@@ -64,7 +70,10 @@ Commands that deliberately detach into another process group/session can escape 
 
 ## Use from an agent
 
-`p skill` prints the bundled, version-matched [agent instructions](skills/porthmeus/SKILL.md); `p --help` lists commands and examples. No provider SDK is needed.
+Run `p skill` for the bundled, version-matched [agent instructions](skills/porthmeus/SKILL.md),
+including the canonical workflow for reusing a session, viewing and verifying web changes through
+its actual Porthmeus URL, and stopping only a newly created validation session. Use Porthmeus rather
+than a parallel raw preview server. `p --help` lists commands and examples; no provider SDK is needed.
 
 JSON commands emit one stdout object with `schema_version: 1`; progress and child output stay in the managed log. Session records contain `session_id`, canonical `cwd`, exact `command` argv, `primary_route`, `helper_routes`, and nullable `log_path`. Routes contain `local_port` and `url`; an unpublished primary route is null. `list` and JSON `url` return a `sessions` array, including an empty successful result. Plain `url` exits 1 when no URL exists. `start` returns `reused` and one `session`; `stop` returns the stopped identity.
 
@@ -117,8 +126,74 @@ macOS automatic discovery requires `ps` and `lsof`; the Nix package supplies bot
 - Tailscale must be signed in on both devices, with MagicDNS, HTTPS certificates, and tailnet access rules for the port. Linux normally needs operator access for the running account.
 - Porthmeus bridges bind to loopback; development commands must bind their own listeners to loopback too. Serve exposes HTTPS privately under tailnet access rules, never Funnel.
 - Host must match the route authority. When present, Origin must match its exact HTTPS authority, including the port; a shared node hostname is not the same origin. Rejected requests get 403 and do not extend idle expiry. Request headers are limited to 32 KiB, including the terminator, without counting buffered body bytes.
-- Each session removes only its own routes; `tailscale serve reset` is never run. Tailscale 1.106 and later requires root to submit the whole Serve config while it contains a filesystem-path or Unix-socket route, even another service's. Porthmeus leaves those routes unchanged and reports the permission failure; `--operator` does not grant this root-only permission. Inspect `tailscale serve status --json` and ask the owning service's administrator to expose it over loopback TCP or provide privileged publication. Porthmeus never removes unrelated routes or elevates privileges automatically.
+- Each session removes only its own routes; `tailscale serve reset` is never run. Tailscale 1.106
+  and later requires root to submit the whole Serve config while it contains a filesystem-path or
+  Unix-socket route, even another service's. `--operator` does not grant that permission. Keep those
+  routes intact; use the optional delegated publisher below rather than running development as root.
 - Certificate names are public in Certificate Transparency logs; the site is not.
+
+### Delegated publication
+
+**One administrator activation; then ordinary `p vp dev`, without a password prompt. Never run
+`sudo p`, `sudo porthmeus`, or the development command as root.**
+
+Use this opt-in when another service's protected Unix-socket or filesystem route prevents normal
+Serve publication. Existing NixOS and nix-darwin module imports still install only the package
+unless enabled. Home Manager and the shell installer do not install privilege rules.
+
+Pin your Porthmeus flake input to a reviewed revision containing publisher support; older releases
+do not provide these options. In your host configuration, import the module and name the accounts
+that may publish:
+
+```nix
+{
+  imports = [ inputs.porthmeus.nixosModules.default ];
+  programs.porthmeus.publisher = {
+    enable = true;
+    users = [ "alice" ];
+  };
+}
+```
+
+For nix-darwin, use `inputs.porthmeus.darwinModules.default` instead. Replace `alice` with your
+existing account name. The allowlist must be nonempty; names start with a lowercase letter or
+underscore, followed by letters, digits, underscores or hyphens, with an optional final `$`.
+
+An administrator reviews and activates this configuration once through the host's normal
+`sudo nixos-rebuild switch` or `sudo darwin-rebuild switch` workflow, including its usual flake
+selection. Open a new login shell afterward, then run `p vp dev` normally. No privileged daemon
+or additional per-project setup is needed.
+
+The module sets `PORTHMEUS_PUBLISHER` to an absolute, immutable `porthmeus-publish` launcher.
+It uses noninteractive `sudo` to execute only the exact Nix-store `porthmeus-publisher`, with no
+arguments, `NOPASSWD` and `NOSETENV`. Only the explicit accounts receive that grant. The launcher
+is available system-wide, but other accounts are denied. Password prompts and automatic privilege
+fallback are disabled; a denial is an error, not a reason to run `sudo p`.
+
+The root helper accepts only bounded numeric loopback/HTTPS port requests, checks the node DNS name
+against the local daemon, and uses standard tailscaled LocalAPI sockets. It cannot accept a command,
+file path, Unix-socket target, arbitrary host or URL, or change Tailscale preferences. Development
+commands, bridges, logs and session controls remain owned by your ordinary account. Closing the
+session's input lease removes only its foreground Serve routes; other services' protected routes
+remain intact.
+
+**Trust limit:** allowlisted accounts can expose loopback HTTP services on this node to clients
+permitted by its tailnet rules; this is not a per-project authorization boundary. Review that
+authority before granting it. Never authorize a publisher in `~/.local/bin`, a mise directory, or
+another user-writable path. Updating an installer-managed binary does not update or authorize the
+root helper: that requires a reviewed Nix configuration update. To revoke access, remove the
+account or disable the option and activate the configuration again. Existing sessions must also
+be stopped to close their live publication leases.
+
+Without `PORTHMEUS_PUBLISHER`, publication keeps its normal LocalAPI/CLI behavior. When explicitly
+set, it must be an absolute executable path; empty or relative values fail. Delegated mode requires
+a standard local tailscaled socket and does not use `--tailscale-cli` as a privilege fallback.
+
+A configured launcher is a trusted, cooperative protocol participant. It must exec the installed
+helper through the approved privilege boundary, preserve its stdin lease, and terminate when that
+lease closes. The standard immutable helper cancels on EOF. A custom executable that ignores EOF
+cannot be forcibly stopped by the unprivileged client without additional root authority.
+Porthmeus never signals root PIDs; bounded cleanup reports failure rather than claiming termination.
 
 ## Check changes
 
