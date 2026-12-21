@@ -7,11 +7,12 @@ on:
   push:
     tags: ["porthmeus-v*"]
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
-
-env:
-  GH_TOKEN: ${{ github.token }}
 
 jobs:
   prepare:
@@ -20,6 +21,16 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --check
+      - run: sh scripts/check-style.sh
+      - run: cargo clippy --all-targets --locked -- -D warnings
       - id: version
         run: |
           version="${GITHUB_REF_NAME#porthmeus-v}"
@@ -29,9 +40,30 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
-            --title "Porthmeus v${{ steps.version.outputs.version }}"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          state="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+            --json tagName,isDraft | jq --arg tag "$GITHUB_REF_NAME" -r \
+            '.[] | select(.tagName == $tag) | .isDraft')"
+          case "$state" in
+            true)
+              echo "Continuing the existing draft release"
+              ;;
+            false)
+              echo "Release is already published; refusing to replace its assets" >&2
+              exit 1
+              ;;
+            "")
+              gh release create "$GITHUB_REF_NAME" --draft --verify-tag --notes-from-tag \
+                --title "Porthmeus v${{ steps.version.outputs.version }}"
+              ;;
+            *)
+              echo "Unexpected release metadata" >&2
+              exit 1
+              ;;
+          esac
 
   build:
     needs: prepare
@@ -53,10 +85,15 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Package
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           stage="$RUNNER_TEMP/stage"
           mkdir -p "$stage"
@@ -76,7 +113,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: |
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           mkdir dist
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --pattern 'porthmeus-*.tar.gz' --dir dist
