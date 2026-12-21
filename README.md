@@ -25,9 +25,12 @@ porthmeus vp dev  # any dev command; open the printed link (`p` is the short com
 - `porthmeus url [port]`: print the HTTPS URLs the running Porthmeus sessions published, only that local port's with `port`; exit 1 when none. An agent reuses a published URL instead of starting a second Porthmeus (`~/.agents/skills/porthmeus`)
 - `--target http://127.0.0.1:8080`: serve an explicit loopback URL instead of discovery
 - `--https 8443`: choose the HTTPS port of the app's route (default: its local port)
-- `--timeout 5m`: discovery deadline (default: 30s)
+- `--timeout 5m`: discovery and route-startup deadline (default: 30s)
+- `--idle-timeout 30m`: stop after this long without an authorized HTTP request to any bridge (default: 30 minutes; `0` disables). The idle clock starts when the route is ready, not during discovery or publication startup. The initial WebSocket upgrade counts as a request; WebSocket frames, pings, backend traffic, and rejected Host/Origin requests do not reset the clock. An abandoned HMR tab therefore cannot keep a server alive forever. Expiry prints an idle message, stops the owned command, removes this session's routes, and exits successfully
 - `--tailscale-cli path`: `tailscale` CLI for machines without a tailscaled local socket
 - `--ignore 4774,9229`: ports discovery never selects as the app, also read from `PORTHMEUS_IGNORE`. A plugin's helper server (an MCP endpoint, an inspector) answers `GET /` too and can bind before the app, so the app's port is the one the list leaves behind. Ignored ports are still published as their own URLs
+- Repeating the same command in the same canonical project directory reuses its URLs, without starting another server. While it is still starting or stopping, the second launch reports that state instead. Publication options and idle timeout stay those of the first launch. Target-only invocations (`--target` without a command) are deduplicated by directory, target, and requested HTTPS port; stopping one never stops the attached server
+- Discovery fails when several listeners answer with a ready (2xx/3xx) HTTP status; an inspector's 400 or an unready helper does not compete with a ready app. Use `--target` or `--ignore` when several ready servers belong to the same command
 
 ## Dashboard
 
@@ -51,7 +54,9 @@ Each row shows its Porthmeus URL, working directory, and command. `x` stops the 
 
 ## Limitations
 
-- Not a daemon: use a persistent terminal to survive an SSH disconnect; a hard kill can leave child processes alive.
+- Not a daemon: keep a persistent terminal to survive an SSH disconnect. A small Unix guardian watches a private control socket and terminates each owned command group on parent exit, including a hard kill, with a bounded graceful interval before force-kill. CLI Serve processes are guarded too; LocalAPI routes disappear when their connection closes
+- Commands that deliberately detach into a different process group/session can escape group cleanup; do not daemonize a development command. Killing both Porthmeus and its guardians, machine failure, or a process stuck in uninterruptible kernel I/O cannot be repaired by an in-process lifecycle guard. No unrelated or globally “stale” server is killed
+- Session lock files remain on disk so concurrent launches always lock the same inode; they hold no running process or RAM after the session ends. Pre-upgrade sessions with a published registry record are reused where their command and working directory can be identified, but gain idle expiry and guardians only after a normal restart
 - Tailscale 1.106 and later reserves the whole Serve config for root while it holds a path or Unix-socket route, another service's included. Porthmeus then publishes its route without those routes and names them on stderr; the service that owns them restores them.
 
 ## References

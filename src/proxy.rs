@@ -3,8 +3,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_REQUEST_BODY_BYTES: u64 = 16 * 1024 * 1024;
@@ -20,12 +20,51 @@ const MAX_IDLE_WORKERS: usize = 2;
 const RELAY_BUFFER: usize = 8 * 1024;
 const HEAD_CHUNK: usize = 2048;
 
+/// Shared by every route and the supervisor. Readiness arms the clock; only an
+/// authorized HTTP request advances it, never WebSocket or backend traffic.
+#[derive(Default)]
+pub struct Activity {
+    last_request: Mutex<Option<Instant>>,
+}
+
+impl Activity {
+    pub(crate) fn start(&self) {
+        *self
+            .last_request
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
+    }
+
+    fn record(&self) {
+        if let Some(last) = self
+            .last_request
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+        {
+            *last = Instant::now();
+        }
+    }
+
+    pub(crate) fn remaining(&self, timeout: Duration) -> Option<Duration> {
+        if timeout.is_zero() {
+            return None;
+        }
+        let last = *self
+            .last_request
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        last.map(|last| timeout.saturating_sub(last.elapsed()))
+    }
+}
+
 /// Read-only per-route settings.
 struct Shared {
     backend: SocketAddr,
     /// `host:port` of the target, sent as Host and matched in Location.
     target_host: String,
     authority: String,
+    activity: Arc<Activity>,
 }
 
 /// Loopback listener in front of the dev server.
@@ -49,7 +88,11 @@ struct Pool {
 impl Bridge {
     /// Binds the loopback bridge listener and resolves the target once. The
     /// bound port is returned so the caller can hand it to Tailscale Serve.
-    pub fn bind(target: &TargetUrl, authority: String) -> Result<(Self, u16), String> {
+    pub fn bind(
+        target: &TargetUrl,
+        authority: String,
+        activity: Arc<Activity>,
+    ) -> Result<(Self, u16), String> {
         let target_host = format!("{}:{}", target.host, target.port);
         let backend = target_host
             .to_socket_addrs()
@@ -68,6 +111,7 @@ impl Bridge {
                     backend,
                     target_host,
                     authority,
+                    activity,
                 },
             },
             port,
@@ -251,6 +295,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
             return;
         }
     }
+    shared.activity.record();
     let backend = match TcpStream::connect_timeout(&shared.backend, BACKEND_CONNECT_TIMEOUT) {
         Ok(backend) => backend,
         Err(_) => {
@@ -350,13 +395,17 @@ fn relay_upgrade(client: TcpStream, backend: TcpStream, head: &RequestHead, shar
     }
     drop(request);
     let streams = [&client, &backend];
-    let mut pipes = [0, 1].map(|_| Pipe {
-        buffer: [0; RELAY_BUFFER],
-        start: 0,
-        end: 0,
-        eof: false,
-        done: false,
-    });
+    // Construct in place: array::map's debug-build temporaries exceed the
+    // worker's stack when its elements each contain an 8 KiB relay buffer.
+    let mut pipes = [const {
+        Pipe {
+            buffer: [0; RELAY_BUFFER],
+            start: 0,
+            end: 0,
+            eof: false,
+            done: false,
+        }
+    }; 2];
     loop {
         // Pipe `side` reads streams[side] and writes streams[1 - side].
         let mut events = [0 as libc::c_short; 2];
@@ -503,6 +552,18 @@ fn relay_exact(client: &mut TcpStream, backend: &mut TcpStream, length: u64) -> 
     Ok(())
 }
 
+fn is_forwarded_header(name: &[u8]) -> bool {
+    [
+        b"x-forwarded-host".as_slice(),
+        b"x-forwarded-proto",
+        b"x-forwarded-for",
+        b"forwarded",
+        b"via",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
+}
+
 /// Hop-by-hop headers plus the ones Porthmeus writes itself.
 fn is_replaced_header(name: &[u8]) -> bool {
     const NAMES: [&[u8]; 9] = [
@@ -516,7 +577,7 @@ fn is_replaced_header(name: &[u8]) -> bool {
         b"trailer",
         b"content-length",
     ];
-    NAMES.iter().any(|known| name.eq_ignore_ascii_case(known))
+    is_forwarded_header(name) || NAMES.iter().any(|known| name.eq_ignore_ascii_case(known))
 }
 
 fn build_forwarded_request(head: &RequestHead, content_length: u64, shared: &Shared) -> Vec<u8> {
@@ -556,7 +617,7 @@ fn build_upgrade_request(head: &RequestHead, shared: &Shared) -> Vec<u8> {
     request.extend_from_slice(head.request_line());
     request.extend_from_slice(b"\r\n");
     for (name, value) in head.headers() {
-        if name.eq_ignore_ascii_case(b"host") {
+        if name.eq_ignore_ascii_case(b"host") || is_forwarded_header(name) {
             continue;
         }
         request.extend_from_slice(name);
@@ -567,7 +628,7 @@ fn build_upgrade_request(head: &RequestHead, shared: &Shared) -> Vec<u8> {
     // Writing into a Vec cannot fail.
     let _ = write!(
         request,
-        "Host: {}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {}\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n",
+        "Host: {}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {}\r\nX-Forwarded-For: 127.0.0.1\r\nVia: 1.0 porthmeus\r\n\r\n",
         shared.target_host, shared.authority
     );
     request.extend_from_slice(head.buffered_body());
@@ -662,6 +723,7 @@ mod tests {
             backend: "127.0.0.1:3000".parse().expect("address"),
             target_host: "127.0.0.1:3000".to_string(),
             authority: AUTHORITY.to_string(),
+            activity: Arc::new(Activity::default()),
         }
     }
 
@@ -744,5 +806,97 @@ mod tests {
         assert!(!request.contains("keep-alive"));
         assert!(!request.contains("Upgrade"));
         assert!(request.ends_with("Connection: close\r\n\r\n"));
+    }
+
+    #[test]
+    fn idle_clock_expires_resets_and_can_be_disabled() {
+        let activity = Activity::default();
+        assert_eq!(activity.remaining(Duration::from_secs(1)), None);
+        activity.record();
+        assert_eq!(activity.remaining(Duration::from_secs(1)), None);
+        activity.start();
+        assert!(activity.remaining(Duration::from_secs(1)).is_some());
+        *activity.last_request.lock().expect("clock") =
+            Some(Instant::now() - Duration::from_secs(10));
+        assert_eq!(
+            activity.remaining(Duration::from_secs(1)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(activity.remaining(Duration::ZERO), None);
+        activity.record();
+        assert!(activity
+            .remaining(Duration::from_secs(1))
+            .is_some_and(|remaining| !remaining.is_zero()));
+    }
+
+    #[test]
+    fn forwarded_headers_have_one_authoritative_value_for_http_and_upgrade() {
+        let head = get_with(&[
+            "Host: server.tail1234.ts.net:9119",
+            "Origin: https://server.tail1234.ts.net:9119",
+            "Connection: Upgrade",
+            "Upgrade: websocket",
+            "X-Forwarded-Host: evil.example",
+            "x-forwarded-host: another.example",
+            "X-Forwarded-Proto: http",
+            "X-Forwarded-For: 192.0.2.1",
+            "Forwarded: host=evil.example;proto=http",
+            "Via: injected",
+        ]);
+        for request in [
+            build_forwarded_request(&head, 0, &shared()),
+            build_upgrade_request(&head, &shared()),
+        ] {
+            let request = String::from_utf8(request).expect("HTTP headers");
+            let lower = request.to_ascii_lowercase();
+            for name in [
+                "x-forwarded-host",
+                "x-forwarded-proto",
+                "x-forwarded-for",
+                "via",
+            ] {
+                assert_eq!(
+                    lower
+                        .lines()
+                        .filter(|line| line.starts_with(&format!("{name}:")))
+                        .count(),
+                    1,
+                    "{name}"
+                );
+            }
+            assert!(request.contains("X-Forwarded-Host: server.tail1234.ts.net:9119\r\n"));
+            assert!(request.contains("X-Forwarded-Proto: https\r\n"));
+            assert!(request.contains("X-Forwarded-For: 127.0.0.1\r\n"));
+            assert!(request.contains("Via: 1.0 porthmeus\r\n"));
+            assert!(request.contains("Origin: https://server.tail1234.ts.net:9119\r\n"));
+            assert!(!request.contains("evil.example"));
+            assert!(!lower.lines().any(|line| line.starts_with("forwarded:")));
+        }
+    }
+
+    #[test]
+    fn rejected_requests_do_not_reset_the_idle_clock() {
+        for headers in [
+            "Host: evil.example\r\n",
+            "Host: server.tail1234.ts.net:9119\r\nOrigin: https://evil.example\r\n",
+        ] {
+            let shared = shared();
+            let before = Instant::now() - Duration::from_secs(10);
+            *shared.activity.last_request.lock().expect("clock") = Some(before);
+            let activity = Arc::clone(&shared.activity);
+            let listener = TcpListener::bind("127.0.0.1:0").expect("isolated listener");
+            let mut client =
+                TcpStream::connect(listener.local_addr().expect("address")).expect("connection");
+            let worker = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept");
+                handle_connection(stream, &shared);
+            });
+            write!(client, "GET / HTTP/1.1\r\n{headers}\r\n").expect("request");
+            let mut response = String::new();
+            client.read_to_string(&mut response).expect("response");
+            worker.join().expect("request worker");
+            assert!(response.contains("403"));
+            assert_eq!(*activity.last_request.lock().expect("clock"), Some(before));
+        }
     }
 }

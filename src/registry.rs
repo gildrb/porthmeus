@@ -26,6 +26,8 @@ struct Record {
     /// The dev command, so a reader can tell two sessions apart.
     command: String,
     routes: Vec<Route>,
+    #[serde(default)]
+    locked: bool,
 }
 
 /// Records this process's routes, replacing any left by an earlier run that
@@ -39,6 +41,7 @@ pub fn write(command: &str, routes: &[Route]) -> Result<(), String> {
         pid: std::process::id(),
         command: command.to_string(),
         routes: routes.to_vec(),
+        locked: true,
     };
     let body = serde_json::to_string(&record).map_err(|error| format!("record routes: {error}"))?;
     std::fs::write(&path, body)
@@ -49,6 +52,38 @@ pub fn write(command: &str, routes: &[Route]) -> Result<(), String> {
 /// pruned by the next reader.
 pub fn remove() {
     let _ = std::fs::remove_file(record_path(std::process::id()));
+}
+
+/// Compatibility with sessions launched before lifetime locks existed.
+pub(crate) fn existing_command(command: &str, cwd: &std::path::Path) -> Vec<Route> {
+    let Some(directory) = record_directory() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let records: Vec<Record> = entries
+        .flatten()
+        .filter_map(|entry| std::fs::read(entry.path()).ok())
+        .filter_map(|body| serde_json::from_slice::<Record>(&body).ok())
+        .filter(|record| {
+            !record.locked
+                && record.pid != std::process::id()
+                && record.command == command
+                && process_alive(record.pid)
+        })
+        .collect();
+    let pids: Vec<u32> = records.iter().map(|record| record.pid).collect();
+    let directories = crate::discovery::working_directories(&pids);
+    records
+        .into_iter()
+        .filter(|record| {
+            directories
+                .get(&record.pid)
+                .is_some_and(|path| std::fs::canonicalize(path).is_ok_and(|path| path == cwd))
+        })
+        .flat_map(|record| record.routes)
+        .collect()
 }
 
 /// Every route a live Porthmeus published, sorted by local port.
@@ -99,7 +134,7 @@ fn record_path(pid: u32) -> PathBuf {
 }
 
 /// Whether a process exists. Signal 0 checks without delivering anything.
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     match i32::try_from(pid) {
         Ok(pid) if pid > 0 => unsafe { libc::kill(pid, 0) == 0 },
         _ => false,

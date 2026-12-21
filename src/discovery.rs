@@ -42,8 +42,7 @@ pub struct LoopbackListener {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Discovery {
     Found(TargetUrl),
-    /// Nothing selectable yet. Lists the listeners that answered without a
-    /// 2xx or 3xx status; empty when nothing answered.
+    /// Nothing selectable yet; lists listeners without a ready HTTP status.
     Pending(Vec<Probe>),
 }
 
@@ -82,7 +81,8 @@ pub fn describe(probes: &[Probe]) -> String {
 /// chosen. A listener answering anything else is not chosen here, even alone:
 /// a helper on the same process (Node's inspector) can listen before the dev
 /// server does. The runner takes a sole such listener at the deadline
-/// (`target`). Returns Pending while nothing is selectable.
+/// (`target`). Returns Pending while nothing is selectable. Multiple ready
+/// listeners are ambiguous; select explicitly with --target or --ignore.
 pub fn discover_target(root_pid: u32, ignore: &[u16]) -> Result<Discovery, String> {
     let owned = owned_processes(root_pid);
     if owned.is_empty() {
@@ -94,16 +94,18 @@ pub fn discover_target(root_pid: u32, ignore: &[u16]) -> Result<Discovery, Strin
         .filter(|listener| !is_ignored(&listener.address, ignore))
         .collect();
     let probes = probe_listeners(shallowest(&owned, listeners));
-    let ready: Vec<&Probe> = probes.iter().filter(|probe| probe.ready()).collect();
-    match ready.as_slice() {
-        [] => Ok(Discovery::Pending(probes)),
-        [chosen] => target(chosen).map(Discovery::Found),
-        _ => {
-            let addresses: Vec<&str> = ready.iter().map(|probe| probe.address.as_str()).collect();
-            Err(format!(
-                "multiple child HTTP listeners found: {addresses:?}; select one with --target"
-            ))
-        }
+    select_target(probes)
+}
+
+fn select_target(probes: Vec<Probe>) -> Result<Discovery, String> {
+    let mut ready = probes.iter().filter(|probe| probe.ready());
+    match (ready.next(), ready.next()) {
+        (None, _) => Ok(Discovery::Pending(probes)),
+        (Some(chosen), None) => target(chosen).map(Discovery::Found),
+        (Some(_), Some(_)) => Err(format!(
+            "multiple ready child HTTP listeners found: {}; select one with --target or exclude helpers with --ignore",
+            describe(&probes)
+        )),
     }
 }
 
@@ -308,3 +310,51 @@ pub use fallback_scan::{
 
 #[cfg(not(target_os = "linux"))]
 mod fallback_scan;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(port: u16, status: u16) -> Probe {
+        Probe {
+            address: format!("127.0.0.1:{port}"),
+            status: Some(status),
+        }
+    }
+
+    #[test]
+    fn multiple_ready_listeners_are_ambiguous() {
+        let error =
+            select_target(vec![probe(3000, 200), probe(3001, 302)]).expect_err("ambiguous app");
+        assert!(error.contains("--target"));
+        assert!(error.contains("--ignore"));
+    }
+
+    #[test]
+    fn ready_app_wins_over_inspector_error() {
+        let result =
+            select_target(vec![probe(3000, 200), probe(9229, 400)]).expect("one ready app");
+        assert_eq!(
+            result,
+            Discovery::Found(TargetUrl {
+                host: "127.0.0.1".to_string(),
+                port: 3000
+            })
+        );
+    }
+
+    #[test]
+    fn ignored_helper_does_not_compete_with_app() {
+        let probes = vec![probe(3000, 200), probe(3001, 200)]
+            .into_iter()
+            .filter(|probe| !is_ignored(&probe.address, &[3001]))
+            .collect();
+        assert_eq!(
+            select_target(probes).expect("selected app"),
+            Discovery::Found(TargetUrl {
+                host: "127.0.0.1".to_string(),
+                port: 3000
+            })
+        );
+    }
+}

@@ -143,3 +143,43 @@ fn ipv6_target_keeps_its_brackets() {
     let target = config.target.expect("target");
     assert_eq!(target.url(), "http://[::1]:5174");
 }
+
+#[test]
+fn idle_timeout_defaults_to_thirty_minutes() {
+    let ParseOutcome::Config(config) = parse_config(&args(&["sh"])).expect("config") else {
+        panic!("expected config");
+    };
+    assert_eq!(config.idle_timeout, std::time::Duration::from_secs(30 * 60));
+}
+
+#[test]
+fn idle_timeout_zero_disables_expiry() {
+    let ParseOutcome::Config(config) =
+        parse_config(&args(&["--idle-timeout", "0", "sh"])).expect("config")
+    else {
+        panic!("expected config");
+    };
+    assert!(config.idle_timeout.is_zero());
+}
+
+#[test]
+fn idle_timeout_accepts_positive_durations() {
+    for (value, seconds) in [("1s", 1), ("5m", 300), ("2h", 7200)] {
+        let ParseOutcome::Config(config) =
+            parse_config(&args(&["--idle-timeout", value, "sh"])).expect("config")
+        else {
+            panic!("expected config");
+        };
+        assert_eq!(config.idle_timeout, std::time::Duration::from_secs(seconds));
+    }
+}
+
+#[test]
+fn idle_timeout_rejects_invalid_values() {
+    for value in ["", "-1s", "never", "1", "0s", "0.0m", "1ms", "1e100h"] {
+        assert!(
+            parse_config(&args(&["--idle-timeout", value, "sh"])).is_err(),
+            "{value}"
+        );
+    }
+}

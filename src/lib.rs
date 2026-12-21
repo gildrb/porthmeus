@@ -1,10 +1,12 @@
 pub mod cli;
 pub mod dashboard;
 pub mod discovery;
+mod guardian;
 pub mod localapi;
 pub mod proxy;
 pub mod registry;
 pub mod runner;
 pub mod serve;
+mod session;
 pub mod signal;
 pub mod tailscale;

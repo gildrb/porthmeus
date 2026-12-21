@@ -23,6 +23,8 @@ pub struct Config {
     pub target: Option<TargetUrl>,
     pub version: bool,
     pub timeout: Duration,
+    /// Time since the last authorized HTTP request; zero disables expiry.
+    pub idle_timeout: Duration,
     /// Ports discovery never selects: helper servers a plugin starts (an MCP
     /// endpoint, an inspector) answer `GET /` too, and the app must win.
     pub ignore: Vec<u16>,
@@ -225,6 +227,7 @@ pub fn parse_config(args: &[String]) -> Result<ParseOutcome, String> {
     let mut target: Option<TargetUrl> = None;
     let mut version = false;
     let mut timeout = Duration::from_secs(30);
+    let mut idle_timeout = Duration::from_secs(30 * 60);
     let mut ignore: Vec<u16> = parse_ports(&std::env::var("PORTHMEUS_IGNORE").unwrap_or_default())?;
     let mut help = false;
     let mut parser = FlagParser::new(args);
@@ -241,6 +244,19 @@ pub fn parse_config(args: &[String]) -> Result<ParseOutcome, String> {
                     if timeout.is_zero() {
                         return Err("timeout must be positive".to_string());
                     }
+                }
+                "idle-timeout" => {
+                    idle_timeout = if value == "0" {
+                        Duration::ZERO
+                    } else {
+                        let duration = parse_duration(&value)?;
+                        if duration.is_zero() {
+                            return Err(
+                                "idle-timeout must be positive, or 0 to disable".to_string()
+                            );
+                        }
+                        duration
+                    };
                 }
                 "version" => version = parse_flag_value(&value, &name)?,
                 "help" | "h" => help = true,
@@ -267,6 +283,7 @@ pub fn parse_config(args: &[String]) -> Result<ParseOutcome, String> {
         target,
         version: false,
         timeout,
+        idle_timeout,
         ignore,
     }))
 }
@@ -311,6 +328,7 @@ pub fn usage_text() -> String {
     text.push_str("  -tailscale-cli string\n    \tpath to Tailscale CLI\n");
     text.push_str("  -version\n    \tprint version\n");
     text.push_str("  -timeout duration\n    \tlocal server discovery deadline (default 30s)\n");
+    text.push_str("  -idle-timeout duration\n    \tstop after no authorized HTTP requests (default 30m; 0 disables)\n");
     text.push_str(
         "  -target string\n    \texplicit loopback HTTP URL instead of automatic discovery\n",
     );

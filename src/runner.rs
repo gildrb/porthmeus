@@ -1,9 +1,11 @@
 use crate::cli::{parse_config, Config, ParseOutcome, TargetUrl};
 use crate::discovery;
+use crate::guardian::GuardedChild as ChildProcess;
 use crate::localapi::PublishedRoute;
 use crate::localapi::Session;
-use crate::proxy::Bridge;
+use crate::proxy::{Activity, Bridge};
 use crate::serve::{serve_command, RESERVED_FUNNEL_PORTS};
+use crate::session::{Acquisition, SessionLock};
 use crate::signal::Events;
 use crate::tailscale::{self, ServeConfig, Tailscale};
 use std::collections::BTreeSet;
@@ -11,37 +13,27 @@ use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 /// Startup-only cadence for listener discovery and CLI readiness checks.
 /// Once the URL is printed, Porthmeus sleeps until a signal, child exit, or
 /// connection arrives.
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_SERVE_ATTEMPTS: usize = 4;
 
-/// Spawned dev command in its own process group.
-struct ChildProcess {
-    process: Child,
-    pid: u32,
-    /// The group was made the terminal's foreground group; Porthmeus takes the
-    /// terminal back once the command is gone.
-    terminal: bool,
-}
-
 /// Foreground `tailscale serve` CLI, used only without a LocalAPI socket.
 /// Its output goes to an unlinked temporary file, read only after it exits:
 /// no capture threads and no buffered copy while it runs.
 struct ServeProcess {
-    process: Child,
+    process: ChildProcess,
     output: File,
 }
 
 impl ServeProcess {
-    fn start(cli: &Path, https_port: u16, bridge: &str) -> Result<Self, String> {
+    fn start(cli: &Path, https_port: u16, bridge: &str, lock: RawFd) -> Result<Self, String> {
         let output = unlinked_temp_file()?;
         let stdout = output
             .try_clone()
@@ -49,11 +41,10 @@ impl ServeProcess {
         let stderr = output
             .try_clone()
             .map_err(|error| format!("start Tailscale Serve: {error}"))?;
-        let process = serve_command(cli, https_port, bridge)
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
-            .spawn()
+        let command = serve_command(cli, https_port, bridge);
+        let (mut builder, control) = ChildProcess::command(&command, Some(lock), libc::SIGINT)?;
+        builder.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+        let process = ChildProcess::start(builder, control)
             .map_err(|error| format!("start Tailscale Serve: {error}"))?;
         Ok(Self { process, output })
     }
@@ -72,7 +63,7 @@ impl ServeProcess {
 
     /// None while running; Some(output) once the CLI exited.
     fn poll_exit(&mut self) -> Option<String> {
-        match self.process.try_wait() {
+        match self.process.process.try_wait() {
             Ok(Some(_)) | Err(_) => Some(self.read_output()),
             Ok(None) => None,
         }
@@ -81,19 +72,7 @@ impl ServeProcess {
     /// SIGINT lets tailscale remove its own foreground session; the kill is
     /// only the fallback for a wedged CLI.
     fn stop(&mut self) -> String {
-        if let Ok(pid) = i32::try_from(self.process.id()) {
-            unsafe {
-                libc::kill(pid, libc::SIGINT);
-            }
-        }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while matches!(self.process.try_wait(), Ok(None)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if matches!(self.process.try_wait(), Ok(None)) {
-            let _ = self.process.kill();
-            let _ = self.process.wait();
-        }
+        self.process.stop(libc::SIGINT);
         self.read_output()
     }
 }
@@ -155,6 +134,16 @@ impl Route {
         }
     }
 
+    /// Drains a Local session's notifications; a CLI route has none.
+    fn drain(&mut self) -> bool {
+        match self {
+            Self::Local(session) => session.drain(),
+            Self::Cli(_) => true,
+        }
+    }
+}
+
+impl Route {
     /// Ends the route. The CLI's output is shown only if it never became
     /// ready: normal route announcements stay hidden.
     fn stop(self, stderr: &mut dyn Write, ready: bool) {
@@ -177,10 +166,14 @@ impl Route {
 enum Exit {
     Signal(i32),
     ChildExited(i32),
+    Idle,
     Failed(Failure),
 }
 
 pub fn run(args: Vec<String>) -> i32 {
+    if args.first().map(String::as_str) == Some(crate::guardian::INTERNAL) {
+        return crate::guardian::run(&args[1..]);
+    }
     let mut stderr = std::io::stderr();
     match parse_config(&args) {
         Ok(ParseOutcome::Help) => {
@@ -225,6 +218,20 @@ impl Failure {
 fn run_config(c: Config) -> i32 {
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
+    let session = match SessionLock::acquire(&c) {
+        Ok(Acquisition::Owned(session)) => session,
+        Ok(Acquisition::Reuse(routes)) => {
+            for route in routes {
+                let _ = writeln!(stdout, "Porthmeus URL: {}", route.url);
+            }
+            let _ = writeln!(stderr, "porthmeus: reusing the existing session; publication options and idle timeout belong to its original invocation");
+            return 0;
+        }
+        Err(error) => {
+            let _ = writeln!(stderr, "porthmeus: {error}");
+            return 1;
+        }
+    };
     let events = match Events::install(&[]) {
         Ok(events) => events,
         Err(error) => {
@@ -233,7 +240,7 @@ fn run_config(c: Config) -> i32 {
         }
     };
 
-    let outcome = supervise(&c, &events, &mut stdout);
+    let outcome = supervise(&c, &events, &mut stdout, &session);
     match outcome {
         Ok(()) => 0,
         Err(failure) => {
@@ -242,16 +249,17 @@ fn run_config(c: Config) -> i32 {
                     let _ = writeln!(stderr, "porthmeus: {message}");
                 }
             }
-            if failure.code == 0 {
-                1
-            } else {
-                failure.code
-            }
+            failure.code
         }
     }
 }
 
-fn supervise(c: &Config, events: &Events, stdout: &mut dyn Write) -> Result<(), Failure> {
+fn supervise(
+    c: &Config,
+    events: &Events,
+    stdout: &mut dyn Write,
+    session: &SessionLock,
+) -> Result<(), Failure> {
     let tailscale = Tailscale::connect(c.tailscale_cli.as_deref()).map_err(Failure::error)?;
     let node = tailscale.node().map_err(Failure::error)?;
     let initial = tailscale.serve_config().map_err(Failure::error)?;
@@ -279,7 +287,7 @@ fn supervise(c: &Config, events: &Events, stdout: &mut dyn Write) -> Result<(), 
     // Spawn the dev command in its own process group.
     let mut child_state: Option<ChildProcess> = None;
     if !c.command.is_empty() {
-        child_state = Some(spawn_child(&c.command).map_err(Failure::error)?);
+        child_state = Some(spawn_child(&c.command, session.fd()).map_err(Failure::error)?);
     }
     let run = Run {
         events,
@@ -290,9 +298,14 @@ fn supervise(c: &Config, events: &Events, stdout: &mut dyn Write) -> Result<(), 
         deadline: Instant::now() + c.timeout,
         ignore: &c.ignore,
         command: c.command.join(" "),
+        session,
+        activity: Arc::new(Activity::default()),
+        idle_timeout: c.idle_timeout,
     };
     let terminal = child_state.as_ref().is_some_and(|child| child.terminal);
     let (exit, route) = run.execute(stdout, c.target.clone(), &mut child_state);
+    // A duplicate must not reuse URLs whose cleanup has begun.
+    let _ = session.publish(&[]);
     // Stop the dev command first, then remove its route, as before.
     let failure = match exit {
         Exit::Signal(signal_number) => {
@@ -300,10 +313,13 @@ fn supervise(c: &Config, events: &Events, stdout: &mut dyn Write) -> Result<(), 
             Failure::plain(128 + signal_number)
         }
         Exit::ChildExited(code) => {
-            if let Some(pid) = child_state.as_ref().map(|child| child.pid) {
-                stop_remaining_group(pid);
-            }
+            terminate_child(&mut child_state, libc::SIGTERM);
             Failure::plain(code)
+        }
+        Exit::Idle => {
+            terminate_child(&mut child_state, libc::SIGTERM);
+            let _ = writeln!(std::io::stderr(), "porthmeus: idle timeout reached (no authorized HTTP requests); stopped this session");
+            Failure::plain(0)
         }
         Exit::Failed(failure) => {
             terminate_child(&mut child_state, libc::SIGTERM);
@@ -317,7 +333,11 @@ fn supervise(c: &Config, events: &Events, stdout: &mut dyn Write) -> Result<(), 
         route.stop(&mut std::io::stderr(), ready);
         crate::registry::remove();
     }
-    Err(failure)
+    if failure.code == 0 {
+        Ok(())
+    } else {
+        Err(failure)
+    }
 }
 
 /// One run's fixed parameters.
@@ -336,6 +356,9 @@ struct Run<'a> {
     /// The dev command, recorded with the routes so a reader can tell two
     /// sessions apart.
     command: String,
+    session: &'a SessionLock,
+    activity: Arc<Activity>,
+    idle_timeout: Duration,
 }
 
 impl Run<'_> {
@@ -364,17 +387,22 @@ impl Run<'_> {
         let route = match self.tailscale {
             Tailscale::Local(api) => api.open_route(&routes).map(Route::Local),
             Tailscale::Cli(cli) => match routes.first() {
-                Some(primary) => ServeProcess::start(cli, primary.https_port, &primary.bridge_url)
-                    .map(|process| {
-                        Route::Cli(CliRoute {
-                            cli: cli.clone(),
-                            https_port: primary.https_port,
-                            bridge_url: primary.bridge_url.clone(),
-                            process: Some(process),
-                            attempts: 1,
-                            retry_at: None,
-                        })
-                    }),
+                Some(primary) => ServeProcess::start(
+                    cli,
+                    primary.https_port,
+                    &primary.bridge_url,
+                    self.session.fd(),
+                )
+                .map(|process| {
+                    Route::Cli(CliRoute {
+                        cli: cli.clone(),
+                        https_port: primary.https_port,
+                        bridge_url: primary.bridge_url.clone(),
+                        process: Some(process),
+                        attempts: 1,
+                        retry_at: None,
+                    })
+                }),
                 None => return (failed("no route to publish"), None),
             },
         };
@@ -392,6 +420,7 @@ impl Run<'_> {
         }
         let mut ready = false;
         if matches!(route, Route::Local(_)) {
+            self.activity.start();
             let recorded: Vec<crate::registry::Route> = published
                 .iter()
                 .map(|(published, target)| crate::registry::Route {
@@ -399,6 +428,9 @@ impl Run<'_> {
                     url: format!("https://{}/", published.authority),
                 })
                 .collect();
+            if let Err(error) = self.session.publish(&recorded) {
+                return (failed(error), Some((route, ready)));
+            }
             if let Err(error) = crate::registry::write(&self.command, &recorded) {
                 let _ = writeln!(std::io::stderr(), "porthmeus: {error}");
             }
@@ -435,7 +467,9 @@ impl Run<'_> {
             };
             taken.insert(https_port);
             let authority = authority(self.dns_name, https_port);
-            let (bridge, bridge_port) = Bridge::bind(&target, authority.clone()).map_err(failed)?;
+            let (bridge, bridge_port) =
+                Bridge::bind(&target, authority.clone(), Arc::clone(&self.activity))
+                    .map_err(failed)?;
             bridge.start().map_err(failed)?;
             published.push((
                 PublishedRoute {
@@ -480,7 +514,9 @@ impl Run<'_> {
                     ))),
                 };
             }
-            self.events.wait(Some(POLL_INTERVAL));
+            self.events.wait(Some(
+                POLL_INTERVAL.min(self.deadline.saturating_duration_since(Instant::now())),
+            ));
         }
     }
 
@@ -502,20 +538,26 @@ impl Run<'_> {
             if let Some(code) = child_exit_code(child_state) {
                 return Exit::ChildExited(code);
             }
+            if self
+                .activity
+                .remaining(self.idle_timeout)
+                .is_some_and(|remaining| remaining.is_zero())
+            {
+                return Exit::Idle;
+            }
+            if route_readable && !route.drain() {
+                return failed(
+                    "Tailscale ended the Serve session: tailscaled restarted or its Serve config was replaced",
+                );
+            }
             let timeout = match route {
-                Route::Local(session) => {
-                    if route_readable && !session.drain() {
-                        return failed(
-                            "Tailscale ended the Serve session: tailscaled restarted or its Serve config was replaced",
-                        );
-                    }
-                    None
-                }
+                Route::Local(_) => None,
                 Route::Cli(cli) => match cli.step(stdout, self, target, ready) {
                     Ok(timeout) => timeout,
                     Err(exit) => return exit,
                 },
             };
+            let timeout = min_timeout(timeout, self.activity.remaining(self.idle_timeout));
             let [route_ready, _] = self.events.wait_with(&[route.fd()], timeout);
             route_readable = route_ready;
         }
@@ -535,8 +577,13 @@ impl CliRoute {
         if self.retry_at.is_some_and(|when| now >= when) {
             self.retry_at = None;
             self.process = Some(
-                ServeProcess::start(&self.cli, self.https_port, &self.bridge_url)
-                    .map_err(failed)?,
+                ServeProcess::start(
+                    &self.cli,
+                    self.https_port,
+                    &self.bridge_url,
+                    run.session.fd(),
+                )
+                .map_err(failed)?,
             );
             self.attempts += 1;
         }
@@ -571,18 +618,28 @@ impl CliRoute {
         let authority = authority(run.dns_name, self.https_port);
         let status = tailscale::read_serve_config(&self.cli).map_err(failed)?;
         if status.owns_route(&authority, &self.bridge_url) {
-            announce(stdout, &authority, target).map_err(Exit::Failed)?;
+            run.activity.start();
             let recorded = [crate::registry::Route {
                 local_port: target.port,
                 url: format!("https://{authority}/"),
             }];
+            run.session.publish(&recorded).map_err(failed)?;
             if let Err(error) = crate::registry::write(&run.command, &recorded) {
                 let _ = writeln!(std::io::stderr(), "porthmeus: {error}");
             }
+            announce(stdout, &authority, target).map_err(Exit::Failed)?;
             *ready = true;
             return Ok(None);
         }
         Ok(Some(POLL_INTERVAL))
+    }
+}
+
+fn min_timeout(left: Option<Duration>, right: Option<Duration>) -> Option<Duration> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(timeout), None) | (None, Some(timeout)) => Some(timeout),
+        (None, None) => None,
     }
 }
 
@@ -650,61 +707,25 @@ fn child_exit_code(child_state: &mut Option<ChildProcess>) -> Option<i32> {
     }
 }
 
-fn spawn_child(command: &[String]) -> Result<ChildProcess, String> {
+fn spawn_child(command: &[String], lock: RawFd) -> Result<ChildProcess, String> {
     let Some(program) = command.first() else {
         return Err("empty command".to_string());
     };
-    let mut builder = Command::new(program);
-    builder.args(&command[1..]);
-    builder.stdin(Stdio::inherit());
-    builder.stdout(Stdio::inherit());
-    builder.stderr(Stdio::inherit());
-    // A dev server that reads its terminal (Vite's shortcuts) must own it: a
-    // background group that touches the terminal is stopped by SIGTTIN.
-    let terminal = unsafe {
-        libc::isatty(libc::STDIN_FILENO) == 1
-            && libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp()
-    };
-    unsafe {
-        builder.pre_exec(move || {
-            // The child becomes its own process group leader so Porthmeus can
-            // signal the whole tree without touching unrelated processes.
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if terminal {
-                hand_terminal(libc::getpgrp());
-            }
-            Ok(())
-        });
-    }
-    let mut process = builder.spawn().map_err(|error| error.to_string())?;
-    let pid = process.id();
-    // The parent half of setpgid guarantees the group exists before any signal.
-    let Ok(pid_i32) = i32::try_from(pid) else {
-        let _ = process.kill();
-        let _ = process.wait();
-        return Err("child pid out of range".to_string());
-    };
-    unsafe {
-        let _ = libc::setpgid(pid_i32, pid_i32);
-    }
-    // Both halves hand over the terminal, so neither order of scheduling
-    // lets the child read it from the background.
-    if terminal {
-        hand_terminal(pid_i32);
-    }
-    Ok(ChildProcess {
-        process,
-        pid,
-        terminal,
-    })
+    let mut command_builder = Command::new(program);
+    command_builder.args(&command[1..]);
+    let (mut builder, control) =
+        ChildProcess::command(&command_builder, Some(lock), libc::SIGTERM)?;
+    builder
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    ChildProcess::start(builder, control)
 }
 
 /// Makes `group` the terminal's foreground process group. SIGTTOU is blocked
 /// meanwhile, since a background caller would otherwise be stopped by it.
 /// Async-signal-safe: the child runs it between fork and exec.
-fn hand_terminal(group: libc::pid_t) {
+pub(crate) fn hand_terminal(group: libc::pid_t) {
     unsafe {
         let mut block: libc::sigset_t = std::mem::zeroed();
         let mut previous: libc::sigset_t = std::mem::zeroed();
@@ -717,34 +738,8 @@ fn hand_terminal(group: libc::pid_t) {
 }
 
 fn terminate_child(child_state: &mut Option<ChildProcess>, signal_number: i32) {
-    if let Some(child) = child_state.take() {
-        crate::signal::signal_process_group(child.pid, signal_number);
-        wait_group_exit(child.pid, TERMINATE_GRACE);
-        if crate::signal::process_group_alive(child.pid) {
-            crate::signal::signal_process_group(child.pid, libc::SIGKILL);
-            wait_group_exit(child.pid, Duration::from_secs(1));
-        }
-        let mut process = child.process;
-        let _ = process.wait();
-    }
-}
-
-fn stop_remaining_group(process_group_id: u32) {
-    if process_group_id == 0 || !crate::signal::process_group_alive(process_group_id) {
-        return;
-    }
-    crate::signal::signal_process_group(process_group_id, libc::SIGTERM);
-    wait_group_exit(process_group_id, TERMINATE_GRACE);
-    if crate::signal::process_group_alive(process_group_id) {
-        crate::signal::signal_process_group(process_group_id, libc::SIGKILL);
-        wait_group_exit(process_group_id, Duration::from_secs(1));
-    }
-}
-
-fn wait_group_exit(process_group_id: u32, deadline: Duration) {
-    let end = Instant::now() + deadline;
-    while crate::signal::process_group_alive(process_group_id) && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(20));
+    if let Some(mut child) = child_state.take() {
+        child.stop(signal_number);
     }
 }
 
