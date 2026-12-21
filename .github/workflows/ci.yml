@@ -30,5 +30,6 @@ jobs:
       - run: cargo fmt --check
       - run: sh scripts/check-style.sh
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
       - run: nix flake check

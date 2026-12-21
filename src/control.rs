@@ -12,8 +12,8 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt}
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const INTERNAL: &str = "--porthmeus-managed";
@@ -148,6 +148,54 @@ pub(crate) fn check_private_file(file: &File) -> Result<(), String> {
   Ok(())
 }
 
+fn capture_metadata(file: &File) -> Result<std::fs::Metadata, String> {
+  let metadata = file.metadata().map_err(|error| error.to_string())?;
+  // A retained capture may already be unlinked; state-file names may not.
+  if !metadata.is_file()
+    || metadata.uid() != unsafe { libc::geteuid() }
+    || metadata.mode() & 0o077 != 0
+    || metadata.nlink() > 1
+  {
+    return Err("managed capture must be a private regular file without extra links".into());
+  }
+  Ok(metadata)
+}
+
+fn remove_original_log(file: &File, path: &Path) -> Result<(), String> {
+  let original = capture_metadata(file)?;
+  let current = match std::fs::symlink_metadata(path) {
+    Ok(metadata) => metadata,
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    Err(error) => return Err(error.to_string()),
+  };
+  if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
+    return Ok(());
+  }
+  if !current.is_file()
+    || current.uid() != unsafe { libc::geteuid() }
+    || current.mode() & 0o077 != 0
+    || current.nlink() != 1
+  {
+    return Err("managed capture metadata changed before cleanup".into());
+  }
+  std::fs::remove_file(path).map_err(|error| error.to_string())
+}
+
+fn reclaim_finished_capture(file: &File, path: &Path) -> Result<bool, Failure> {
+  // The caller has observed its retained helper exit. A collector can only
+  // fork after acquiring this lease, and retains it until its own exit.
+  if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    let error = std::io::Error::last_os_error();
+    return if error.kind() == std::io::ErrorKind::WouldBlock {
+      Ok(false)
+    } else {
+      Err(Failure::state(error))
+    };
+  }
+  remove_original_log(file, path).map_err(Failure::state)?;
+  Ok(true)
+}
+
 fn valid_id(id: &str) -> bool {
   id.len() == 32
     && id
@@ -163,9 +211,36 @@ fn new_id() -> Result<String, String> {
   Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+fn is_private_socket(metadata: &std::fs::Metadata) -> bool {
+  metadata.uid() == unsafe { libc::geteuid() }
+    && metadata.file_type().is_socket()
+    && metadata.mode() & 0o077 == 0
+    && metadata.nlink() == 1
+}
+
+fn retire_socket(path: &Path, identity: (u64, u64)) -> std::io::Result<()> {
+  let metadata = match std::fs::symlink_metadata(path) {
+    Ok(metadata) => metadata,
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    Err(error) => return Err(error),
+  };
+  if !is_private_socket(&metadata) || (metadata.dev(), metadata.ino()) != identity {
+    return Err(std::io::Error::new(
+      std::io::ErrorKind::PermissionDenied,
+      "control endpoint changed before retirement",
+    ));
+  }
+  match std::fs::remove_file(path) {
+    Ok(()) => Ok(()),
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(error) => Err(error),
+  }
+}
+
 pub(crate) struct Owner {
   session: Arc<Mutex<Session>>,
   path: PathBuf,
+  socket_identity: (u64, u64),
   worker: Option<(UnixStream, std::thread::JoinHandle<()>)>,
 }
 
@@ -185,6 +260,11 @@ impl Owner {
     // The containing directory is private; socket permissions are private too.
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
       .map_err(|error| error.to_string())?;
+    let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+    if !is_private_socket(&metadata) {
+      return Err("private control endpoint changed during creation".into());
+    }
+    let socket_identity = (metadata.dev(), metadata.ino());
     let session = Arc::new(Mutex::new(Session {
       session_id: id.clone(),
       cwd: identity.cwd.clone(),
@@ -246,6 +326,7 @@ impl Owner {
       worker: Some((completion, thread)),
       session,
       path,
+      socket_identity,
     })
   }
 
@@ -290,40 +371,54 @@ fn terminate_self(stream: &mut UnixStream, operation: &Operation<'_>) {
 
 impl Drop for Owner {
   fn drop(&mut self) {
+    // Namespace removal must precede cancellation: a connected client can
+    // otherwise observe EOF while the still-present path disproves shutdown.
+    let _ = retire_socket(&self.path, self.socket_identity);
     if let Some((completion, thread)) = self.worker.take() {
       drop(completion);
       let _ = thread.join();
     }
-    let _ = std::fs::remove_file(&self.path);
   }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum FailureKind {
   Usage,
   State,
   Control,
+  ControlTimedOut,
+  ClosedTransport,
+  ClosedSession(String),
   Missing,
   Startup,
   StartupTimeout,
-  Terminated(crate::runner::RunOutcome),
+  Terminated {
+    session_id: String,
+    outcome: crate::runner::RunOutcome,
+  },
   StopTimeout,
   Legacy,
 }
 
 impl FailureKind {
-  fn wire(self) -> (i32, &'static str) {
+  fn wire(&self) -> (i32, &'static str) {
     match self {
       Self::Usage => (2, "usage"),
       Self::State => (1, "state_unavailable"),
-      Self::Control => (1, "control_unavailable"),
+      Self::Control | Self::ControlTimedOut | Self::ClosedTransport | Self::ClosedSession(_) => {
+        (1, "control_unavailable")
+      }
       Self::Missing => (3, "not_found"),
-      Self::Startup | Self::Terminated(crate::runner::RunOutcome::Exited(_)) => {
-        (1, "startup_failed")
-      }
-      Self::StartupTimeout | Self::Terminated(crate::runner::RunOutcome::TimedOut) => {
-        (4, "startup_timeout")
-      }
+      Self::Startup
+      | Self::Terminated {
+        outcome: crate::runner::RunOutcome::Exited(_),
+        ..
+      } => (1, "startup_failed"),
+      Self::StartupTimeout
+      | Self::Terminated {
+        outcome: crate::runner::RunOutcome::TimedOut,
+        ..
+      } => (4, "startup_timeout"),
       Self::StopTimeout => (4, "stop_timeout"),
       Self::Legacy => (1, "legacy_session"),
     }
@@ -352,13 +447,43 @@ impl Failure {
     Self::new(FailureKind::Control, error.to_string())
   }
 
+  fn stop_timeout() -> Self {
+    Self::new(
+      FailureKind::StopTimeout,
+      "session cleanup did not finish before deadline",
+    )
+  }
+
+  fn transport(error: SocketError) -> Self {
+    let kind = match &error {
+      SocketError::Io(error)
+        if matches!(
+          error.kind(),
+          std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::UnexpectedEof
+        ) =>
+      {
+        FailureKind::ClosedTransport
+      }
+      SocketError::TimedOut => FailureKind::ControlTimedOut,
+      SocketError::Io(_) | SocketError::Interrupted(_) => FailureKind::Control,
+    };
+    Self::new(kind, error.to_string())
+  }
+
   fn startup(error: impl std::fmt::Display) -> Self {
     Self::new(FailureKind::Startup, error.to_string())
   }
 
-  fn terminated(outcome: crate::runner::RunOutcome) -> Self {
+  fn terminated(session_id: String, outcome: crate::runner::RunOutcome) -> Self {
     Self::new(
-      FailureKind::Terminated(outcome),
+      FailureKind::Terminated {
+        session_id,
+        outcome,
+      },
       "supervisor exited before route readiness",
     )
   }
@@ -396,11 +521,7 @@ fn request(path: &Path, text: &str, deadline: Option<Instant>) -> Result<Option<
     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
     Err(error) => return Err(Failure::control(error)),
   };
-  if metadata.uid() != unsafe { libc::geteuid() }
-    || !metadata.file_type().is_socket()
-    || metadata.mode() & 0o077 != 0
-    || metadata.nlink() != 1
-  {
+  if !is_private_socket(&metadata) {
     return Err(Failure::control("untrusted control endpoint"));
   }
   let operation = Operation::new(deadline, Cancellation::None);
@@ -414,29 +535,31 @@ fn request(path: &Path, text: &str, deadline: Option<Instant>) -> Result<Option<
     {
       // Generation IDs never rebound: a refused owned socket is stale,
       // including foreground owners killed before Drop could unlink it.
-      match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(Failure::control(error)),
-      }
+      retire_socket(path, (metadata.dev(), metadata.ino())).map_err(Failure::control)?;
       return Ok(None);
     }
-    Err(error) => return Err(Failure::control(error)),
+    Err(error) => return Err(Failure::transport(error)),
   };
   operation
     .write_all(&mut stream, text.as_bytes())
-    .map_err(Failure::control)?;
+    .map_err(Failure::transport)?;
   stream
     .shutdown(std::net::Shutdown::Write)
-    .map_err(Failure::control)?;
+    .map_err(|error| Failure::transport(SocketError::Io(error)))?;
   operation
     .read_to_end(&mut stream, 1024 * 1024)
     .map(Some)
-    .map_err(Failure::control)
+    .map_err(Failure::transport)
 }
 
 fn inspect(path: &Path, id: &str, deadline: Option<Instant>) -> Result<Option<Session>, Failure> {
-  let Some(body) = request(path, &format!("inspect {id}"), deadline)? else {
+  let Some(body) = request(path, &format!("inspect {id}"), deadline).map_err(|mut failure| {
+    if failure.kind == FailureKind::ClosedTransport {
+      failure.kind = FailureKind::ClosedSession(id.to_owned());
+    }
+    failure
+  })?
+  else {
     return Ok(None);
   };
   let (identity, target, termination, mut session): (
@@ -444,7 +567,13 @@ fn inspect(path: &Path, id: &str, deadline: Option<Instant>) -> Result<Option<Se
     Option<TargetUrl>,
     Option<crate::runner::RunOutcome>,
     Session,
-  ) = serde_json::from_slice(&body).map_err(Failure::control)?;
+  ) = serde_json::from_slice(&body).map_err(|error| {
+    if body.is_empty() {
+      Failure::new(FailureKind::ClosedSession(id.to_owned()), error.to_string())
+    } else {
+      Failure::control(error)
+    }
+  })?;
   if session.session_id != id {
     return Err(Failure::control("control endpoint identity mismatch"));
   }
@@ -585,22 +714,78 @@ fn stop_session(id: &str) -> Result<(), Failure> {
   let directory = private_directory("porthmeus-control").map_err(Failure::state)?;
   let path = directory.join(format!("{id}.sock"));
   let deadline = Instant::now() + Duration::from_secs(10);
-  let response = request(&path, &format!("stop {id}"), Some(deadline))?
+  request_stop(&path, id, deadline)?;
+  wait_for_cleanup(&path, id, deadline, CleanupProof::Namespace)
+}
+
+fn request_stop(path: &Path, id: &str, deadline: Instant) -> Result<(), Failure> {
+  let response = request(path, &format!("stop {id}"), Some(deadline))?
     .ok_or_else(|| Failure::new(FailureKind::Missing, "owned session is missing or stale"))?;
   if response != b"stopping" {
     return Err(Failure::control("session could not accept a graceful stop"));
   }
-  wait_for_cleanup(&path, deadline)
+  Ok(())
 }
 
-fn wait_for_cleanup(path: &Path, deadline: Instant) -> Result<(), Failure> {
+fn closing_endpoint_gone(failure: &Failure, id: &str, path: &Path) -> Result<bool, Failure> {
+  if !matches!(&failure.kind, FailureKind::ClosedSession(peer) if peer == id) {
+    return Ok(false);
+  }
+  match std::fs::symlink_metadata(path) {
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+    Ok(_) => Ok(false),
+    Err(error) => Err(Failure::control(error)),
+  }
+}
+
+fn endpoint_pending(path: &Path, id: &str, deadline: Instant) -> Result<bool, Failure> {
+  match inspect(path, id, Some(deadline)) {
+    Ok(session) => Ok(session.is_some()),
+    Err(failure) => {
+      if failure.kind == FailureKind::ControlTimedOut && Instant::now() >= deadline {
+        return Err(Failure::stop_timeout());
+      }
+      if closing_endpoint_gone(&failure, id, path)? {
+        Ok(false)
+      } else {
+        Err(failure)
+      }
+    }
+  }
+}
+
+enum CleanupProof<'a> {
+  Namespace,
+  Spawned {
+    process: &'a mut ManagedProcess,
+    log: &'a File,
+  },
+}
+
+impl CleanupProof<'_> {
+  fn capture_pending(&mut self, path: &Path) -> Result<bool, Failure> {
+    match self {
+      Self::Namespace => path.try_exists().map_err(Failure::state),
+      Self::Spawned { process, log } => {
+        if process.try_wait().map_err(Failure::control)?.is_none() {
+          return Ok(true);
+        }
+        reclaim_finished_capture(log, path).map(|finished| !finished)
+      }
+    }
+  }
+}
+
+fn wait_for_cleanup(
+  path: &Path,
+  id: &str,
+  deadline: Instant,
+  mut proof: CleanupProof<'_>,
+) -> Result<(), Failure> {
   let log = path.with_extension("log");
-  while path.try_exists().map_err(Failure::control)? || log.try_exists().map_err(Failure::state)? {
+  while endpoint_pending(path, id, deadline)? || proof.capture_pending(&log)? {
     if Instant::now() >= deadline {
-      return Err(Failure::new(
-        FailureKind::StopTimeout,
-        "session cleanup did not finish before deadline",
-      ));
+      return Err(Failure::stop_timeout());
     }
     std::thread::sleep(Duration::from_millis(25));
   }
@@ -643,7 +828,7 @@ fn log_tail(file: &mut File) -> String {
 
 enum Startup {
   Existing(String),
-  Spawned { id: String, process: Child },
+  Spawned { id: String, process: ManagedProcess },
 }
 
 #[derive(Debug)]
@@ -652,9 +837,117 @@ struct Candidate {
   reused: bool,
 }
 
+fn helper_outcome(status: ExitStatus) -> crate::runner::RunOutcome {
+  match status.code() {
+    Some(0) => crate::runner::RunOutcome::Exited(0),
+    Some(4) => crate::runner::RunOutcome::TimedOut,
+    _ => crate::runner::RunOutcome::Exited(1),
+  }
+}
+
+struct ManagedProcess {
+  child: Child,
+  observer: Option<ExitObserver>,
+}
+
+impl ManagedProcess {
+  fn new(child: Child) -> Self {
+    Self {
+      child,
+      observer: None,
+    }
+  }
+
+  fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+    match self.observer.take() {
+      Some(observer) => self.finish_observation(observer, Instant::now()),
+      None => self.child.try_wait(),
+    }
+  }
+
+  fn wait_until(&mut self, deadline: Instant) -> std::io::Result<Option<ExitStatus>> {
+    let observer = match self.observer.take() {
+      Some(observer) => observer,
+      None => {
+        if let Some(status) = self.child.try_wait()? {
+          return Ok(Some(status));
+        }
+        ExitObserver::start(self.child.id())?
+      }
+    };
+    self.finish_observation(observer, deadline)
+  }
+
+  fn finish_observation(
+    &mut self,
+    observer: ExitObserver,
+    deadline: Instant,
+  ) -> std::io::Result<Option<ExitStatus>> {
+    if observer.wait_until(deadline)? {
+      self.child.wait().map(Some)
+    } else {
+      self.observer = Some(observer);
+      Ok(None)
+    }
+  }
+
+  fn cancel_until(&mut self, deadline: Instant) -> std::io::Result<bool> {
+    if self.try_wait()?.is_some() {
+      return Ok(true);
+    }
+    self.child.kill()?;
+    Ok(self.wait_until(deadline)?.is_some())
+  }
+}
+
+struct ExitObserver {
+  completion: mpsc::Receiver<std::io::Result<()>>,
+}
+
+impl ExitObserver {
+  fn start(pid: u32) -> std::io::Result<Self> {
+    let (completed, completion) = mpsc::channel();
+    drop(
+      std::thread::Builder::new()
+        .name("p-start-exit".into())
+        .spawn(move || {
+          let result = loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            if unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) }
+              == 0
+            {
+              break Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+              break Err(error);
+            }
+          };
+          // This is the last action: receipt proves the observer cannot use this
+          // PID again. Only ManagedProcess's retained Child ever reaps it.
+          let _ = completed.send(result);
+        })?,
+    );
+    Ok(Self { completion })
+  }
+
+  fn wait_until(&self, deadline: Instant) -> std::io::Result<bool> {
+    match self
+      .completion
+      .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+      Ok(result) => result.map(|()| true),
+      Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
+      Err(mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::other(
+        "exit observer ended without a result",
+      )),
+    }
+  }
+}
+
 fn starting_session(session: Session) -> Result<Session, Failure> {
   match session.termination {
-    Some(outcome) => Err(Failure::terminated(outcome)),
+    Some(outcome) => Err(Failure::terminated(session.session_id, outcome)),
     None => Ok(session),
   }
 }
@@ -666,50 +959,63 @@ impl Startup {
     directory: &Path,
     deadline: Instant,
   ) -> Result<Option<Candidate>, Failure> {
-    let (session, completed) = match self {
-      Self::Existing(id) => (
-        inspect(&directory.join(format!("{id}.sock")), id, Some(deadline))?
-          .ok_or_else(|| Failure::terminated(crate::runner::RunOutcome::Exited(1)))?,
-        false,
-      ),
-      Self::Spawned { process, .. } => {
-        let session = matching_session(identity, deadline);
-        // Recheck the retained child after IPC: its typed terminal
-        // outcome wins over a socket disappearing during normal cleanup.
-        // Private helpers normalize raw app exits to operational1;
-        // only their typed startup timeout is represented by status4.
-        let completed = match process.try_wait().map_err(Failure::startup)? {
-          None => false,
-          Some(status) if status.success() => true,
-          Some(status) => {
-            let outcome = match status.code() {
-              Some(4) => crate::runner::RunOutcome::TimedOut,
-              _ => crate::runner::RunOutcome::Exited(1),
-            };
-            return Err(Failure::terminated(outcome));
-          }
-        };
-        match session? {
-          Some(session) => (session, completed),
-          None => {
-            if completed && !identity.owned().map_err(Failure::state)? {
-              return Err(Failure::terminated(crate::runner::RunOutcome::Exited(0)));
-            }
-            return Ok(None);
-          }
-        }
-      }
+    let observation = match self {
+      Self::Existing(id) => inspect(&directory.join(format!("{id}.sock")), id, Some(deadline)),
+      Self::Spawned { .. } => matching_session(identity, deadline),
     };
-    self.candidate(session, completed).map(Some)
+    self.observed(observation, identity, directory, deadline)
   }
 
-  fn candidate(&self, session: Session, completed: bool) -> Result<Candidate, Failure> {
+  fn observed(
+    &mut self,
+    observation: Result<Option<Session>, Failure>,
+    identity: &crate::session::Identity,
+    directory: &Path,
+    deadline: Instant,
+  ) -> Result<Option<Candidate>, Failure> {
+    match self {
+      Self::Existing(id) => {
+        let session = observation?
+          .ok_or_else(|| Failure::terminated(id.clone(), crate::runner::RunOutcome::Exited(1)))?;
+        self.candidate(session, None).map(Some)
+      }
+      Self::Spawned { id, process } => {
+        let outcome = process
+          .try_wait()
+          .map_err(Failure::startup)?
+          .map(helper_outcome);
+        match observation {
+          // A different live winner, including an unpublished foreground owner,
+          // is not governed by the losing helper's private exit status.
+          Ok(Some(session)) => self.candidate(session, outcome).map(Some),
+          Ok(None) => match outcome {
+            Some(crate::runner::RunOutcome::Exited(0))
+              if identity.owned().map_err(Failure::state)? =>
+            {
+              Ok(None)
+            }
+            Some(outcome) => Err(Failure::terminated(id.clone(), outcome)),
+            None => Ok(None),
+          },
+          Err(failure) => Err(self.resolve_disconnection(failure, outcome, directory, deadline)),
+        }
+      }
+    }
+  }
+
+  fn candidate(
+    &self,
+    session: Session,
+    outcome: Option<crate::runner::RunOutcome>,
+  ) -> Result<Candidate, Failure> {
     let reused = match self {
       Self::Existing(_) => true,
       Self::Spawned { id, .. } => *id != session.session_id,
     };
-    if completed && !reused {
-      return Err(Failure::terminated(crate::runner::RunOutcome::Exited(0)));
+    if !reused {
+      if let Some(outcome) = outcome {
+        return Err(Failure::terminated(session.session_id, outcome));
+      }
     }
     Ok(Candidate {
       session: starting_session(session)?,
@@ -717,24 +1023,75 @@ impl Startup {
     })
   }
 
-  fn cleanup(&self, failure: &Failure) -> Result<(), Failure> {
-    if let Self::Spawned { id, .. } = self {
-      if matches!(failure.kind, FailureKind::Terminated(_)) {
-        // The owner has already begun cleanup. A second stop can race
-        // its listener shutdown and conceal the authoritative error.
-        let directory = private_directory("porthmeus-control").map_err(Failure::state)?;
-        return wait_for_cleanup(
-          &directory.join(format!("{id}.sock")),
-          Instant::now() + Duration::from_secs(10),
-        );
-      }
-      match stop_session(id) {
-        Ok(()) => {}
-        Err(error) if error.kind == FailureKind::Missing => {}
-        Err(error) => return Err(error),
+  fn resolve_disconnection(
+    &mut self,
+    mut failure: Failure,
+    outcome: Option<crate::runner::RunOutcome>,
+    directory: &Path,
+    deadline: Instant,
+  ) -> Failure {
+    let Self::Spawned { id, process } = self else {
+      return failure;
+    };
+    match closing_endpoint_gone(&failure, id, &directory.join(format!("{id}.sock"))) {
+      Ok(true) => {}
+      Ok(false) => return failure,
+      Err(error) => return error,
+    }
+    if let Some(outcome) = outcome {
+      return Failure::terminated(id.clone(), outcome);
+    }
+    if Instant::now() >= deadline {
+      return failure;
+    }
+    match process.wait_until(deadline) {
+      Ok(Some(status)) => Failure::terminated(id.clone(), helper_outcome(status)),
+      // Retain the observer with its Child. Active cleanup may cancel the child,
+      // but cannot reap until that same observer acknowledges completion.
+      Ok(None) => failure,
+      Err(error) => {
+        failure
+          .message
+          .push_str(&format!("; observe supervisor exit: {error}"));
+        failure
       }
     }
+  }
+
+  fn cleanup(&mut self, failure: &Failure, log: &File) -> Result<(), Failure> {
+    if let Self::Spawned { id, process } = self {
+      let directory = private_directory("porthmeus-control").map_err(Failure::state)?;
+      return cleanup_spawned(id, process, failure, &directory, log);
+    }
     Ok(())
+  }
+}
+
+fn cleanup_spawned(
+  id: &str,
+  process: &mut ManagedProcess,
+  failure: &Failure,
+  directory: &Path,
+  log: &File,
+) -> Result<(), Failure> {
+  let deadline = Instant::now() + Duration::from_secs(10);
+  let path = directory.join(format!("{id}.sock"));
+  if matches!(&failure.kind, FailureKind::Terminated { session_id, .. } if session_id == id) {
+    // Only this generation's terminal event proves its cleanup already began.
+    // Stopping it again can race shutdown and conceal the authoritative error.
+    return wait_for_cleanup(&path, id, deadline, CleanupProof::Spawned { process, log });
+  }
+  match request_stop(&path, id, deadline) {
+    Ok(()) => wait_for_cleanup(&path, id, deadline, CleanupProof::Spawned { process, log }),
+    Err(error) if error.kind == FailureKind::Missing => {
+      // Absence is not completion: this precise retained helper may not yet
+      // have created Owner. Its cancellation status never replaces the error.
+      if !process.cancel_until(deadline).map_err(Failure::control)? {
+        return Err(Failure::stop_timeout());
+      }
+      wait_for_cleanup(&path, id, deadline, CleanupProof::Spawned { process, log })
+    }
+    Err(error) => Err(error),
   }
 }
 
@@ -754,7 +1111,7 @@ fn await_ready(
   );
   loop {
     let observation = match first.take() {
-      Some(session) => Some(startup.candidate(session, false)?),
+      Some(session) => Some(startup.candidate(session, None)?),
       None => startup.observe(identity, directory, waiting_for_route.0)?,
     };
     let (expires, message) = match observation {
@@ -854,22 +1211,43 @@ fn start(config: Config, args: &[String], log: &mut Option<File>) -> Result<Star
   let executable = std::env::current_exe().map_err(Failure::startup)?;
   let id = new_id().map_err(Failure::state)?;
   let log_path = directory.join(format!("{id}.log"));
-  *log = Some(
-    OpenOptions::new()
+  let retained = OpenOptions::new()
+    .read(true)
+    .write(true)
+    .create_new(true)
+    .mode(0o600)
+    .custom_flags(libc::O_NOFOLLOW)
+    .open(&log_path)
+    .map_err(Failure::state)?;
+  let lease = (|| {
+    // Keep the reporting FD while cleanup borrows the original capture.
+    *log = Some(retained.try_clone().map_err(Failure::state)?);
+    let lease = OpenOptions::new()
       .read(true)
       .write(true)
-      .create_new(true)
-      .mode(0o600)
       .custom_flags(libc::O_NOFOLLOW)
       .open(&log_path)
-      .map_err(Failure::state)?,
-  );
+      .map_err(Failure::state)?;
+    let original = capture_metadata(&retained).map_err(Failure::state)?;
+    let opened = capture_metadata(&lease).map_err(Failure::state)?;
+    if (opened.dev(), opened.ino()) != (original.dev(), original.ino()) {
+      return Err(Failure::state("managed capture was replaced before launch"));
+    }
+    Ok(lease)
+  })();
+  let lease = match lease {
+    Ok(lease) => lease,
+    Err(error) => {
+      let _ = remove_original_log(&retained, &log_path);
+      return Err(error);
+    }
+  };
   let mut command = Command::new(executable);
   command
     .arg(INTERNAL)
     .arg(&id)
     .args(args)
-    .stdin(Stdio::null())
+    .stdin(Stdio::from(lease))
     .stdout(Stdio::null())
     .stderr(Stdio::null());
   unsafe {
@@ -890,15 +1268,18 @@ fn start(config: Config, args: &[String], log: &mut Option<File>) -> Result<Star
   let child = match command.spawn() {
     Ok(child) => child,
     Err(error) => {
-      let _ = std::fs::remove_file(log_path);
+      let _ = remove_original_log(&retained, &log_path);
       return Err(Failure::new(FailureKind::Startup, error.to_string()));
     }
   };
   drop(command);
-  let mut startup = Startup::Spawned { id, process: child };
+  let mut startup = Startup::Spawned {
+    id,
+    process: ManagedProcess::new(child),
+  };
   let result = await_ready(&mut startup, None, &identity, &directory, deadline, log);
   if let Err(failure) = &result {
-    startup.cleanup(failure)?;
+    startup.cleanup(failure, &retained)?;
   }
   result
 }
@@ -914,6 +1295,15 @@ fn managed(args: &[String]) -> i32 {
     Ok(executable) => executable,
     Err(_) => return 1,
   };
+  let log = match std::io::stdin().as_fd().try_clone_to_owned() {
+    Ok(log) => File::from(log),
+    Err(_) => return 1,
+  };
+  if capture_metadata(&log).is_err()
+    || unsafe { libc::flock(log.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+  {
+    return 1;
+  }
   // Only this supervisor owns completion's CLOEXEC writer. App descendants
   // may retain stdout, but cannot delay collector cleanup, even after SIGKILL.
   let (completion, inherited) = match UnixStream::pair() {
@@ -927,7 +1317,7 @@ fn managed(args: &[String]) -> i32 {
     .arg(id)
     .arg(inherited_fd.to_string())
     .stdin(Stdio::piped())
-    .stdout(Stdio::null())
+    .stdout(Stdio::from(log))
     .stderr(Stdio::null());
   unsafe {
     command.pre_exec(move || {
@@ -942,6 +1332,16 @@ fn managed(args: &[String]) -> i32 {
     Err(_) => return 1,
   };
   drop(command);
+  // The collector alone retains the log lease. Dev descendants get the same
+  // closed-input behavior as before, never a capture descriptor or its lease.
+  let null = match File::open("/dev/null") {
+    Ok(null) => null,
+    Err(_) => return 1,
+  };
+  if unsafe { libc::dup2(null.as_raw_fd(), 0) } < 0 {
+    return 1;
+  }
+  drop(null);
   let Some(output) = capture.stdin.take() else {
     return 1;
   };
@@ -995,29 +1395,24 @@ fn logger(args: &[String]) -> i32 {
     Err(_) => return 1,
   };
   let path = directory.join(format!("{id}.log"));
-  let log = match OpenOptions::new()
-    .write(true)
-    .custom_flags(libc::O_NOFOLLOW)
-    .open(&path)
-  {
-    Ok(log) => log,
+  let mut log = match std::io::stdout().as_fd().try_clone_to_owned() {
+    Ok(log) => File::from(log),
     Err(_) => return 1,
   };
-  if check_private_file(&log).is_err() {
+  if capture_metadata(&log).is_err() {
     return 1;
   }
   let input = match std::io::stdin().as_fd().try_clone_to_owned() {
     Ok(input) => File::from(input),
     Err(_) => return 1,
   };
-  let captured = match capture_logs(input, log, &completion) {
+  let captured = match capture_logs(input, &mut log, &completion) {
     Ok(CompletedCapture(captured)) => captured,
     Err(_) => return 1,
   };
-  // capture_logs always waits for independent supervisor completion, including
-  // on output/IO failure. Never remove an endpoint while its owner is alive.
-  let _ = std::fs::remove_file(directory.join(format!("{id}.sock")));
-  let _ = std::fs::remove_file(path);
+  // The collector owns capture retirement, not the control endpoint's inode.
+  // Owner Drop or guarded stale inspection retires the endpoint.
+  let _ = remove_original_log(&log, &path);
   i32::from(captured.is_err())
 }
 
@@ -1036,10 +1431,10 @@ impl TailCapture {
   pub(crate) fn start(output: &File) -> Result<(Self, UnixStream), String> {
     let (reader, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
     let (completion, lifetime) = UnixStream::pair().map_err(|error| error.to_string())?;
-    let output = output.try_clone().map_err(|error| error.to_string())?;
+    let mut output = output.try_clone().map_err(|error| error.to_string())?;
     let thread = std::thread::Builder::new()
       .name("porthmeus-diagnostics".into())
-      .spawn(move || capture_logs(reader, output, &lifetime))
+      .spawn(move || capture_logs(reader, &mut output, &lifetime))
       .map_err(|error| error.to_string())?;
     Ok((
       Self {
@@ -1084,7 +1479,7 @@ fn poll_pair(
 
 fn capture_logs(
   input: impl Read + AsRawFd,
-  log: File,
+  log: &mut File,
   completion: &UnixStream,
 ) -> Result<CompletedCapture, String> {
   let captured = drain_logs(input, log, completion.as_raw_fd());
@@ -1094,7 +1489,7 @@ fn capture_logs(
 
 fn drain_logs(
   mut input: impl Read + AsRawFd,
-  mut log: File,
+  log: &mut File,
   completion: RawFd,
 ) -> Result<(), String> {
   let mut tail = VecDeque::with_capacity(LOG_LIMIT);
@@ -1139,6 +1534,134 @@ mod tests {
   use super::*;
   use std::net::{TcpListener, ToSocketAddrs};
   use std::sync::mpsc;
+
+  fn owner_record(path: &Path, worker: (UnixStream, std::thread::JoinHandle<()>)) -> Owner {
+    let metadata = std::fs::symlink_metadata(path).unwrap();
+    Owner {
+      session: Arc::new(Mutex::new(session_record(&new_id().unwrap(), path))),
+      path: path.to_owned(),
+      socket_identity: (metadata.dev(), metadata.ino()),
+      worker: Some(worker),
+    }
+  }
+
+  #[test]
+  fn owner_unlinks_its_endpoint_before_cancelling_a_connected_request() {
+    let (_directory, path, listener) = endpoint();
+    let (completion, lifetime) = UnixStream::pair().unwrap();
+    let (accepted, acceptance) = mpsc::channel();
+    let (observed, observation) = mpsc::channel();
+    let endpoint = path.clone();
+    let worker = std::thread::spawn(move || {
+      let mut stream = accept(listener).unwrap();
+      accepted.send(()).unwrap();
+      let operation = Operation::new(None, Cancellation::Lifetime(&lifetime));
+      let failure = operation
+        .read_to_end(&mut stream, REQUEST_LIMIT)
+        .unwrap_err();
+      let absent = matches!(
+        std::fs::symlink_metadata(endpoint),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+      );
+      observed.send((failure, absent)).unwrap();
+    });
+    let owner = owner_record(&path, (completion, worker));
+    let operation = Operation::new(None, Cancellation::None);
+    let mut client = operation.connect(&path).unwrap();
+    operation.write_all(&mut client, b"inspect ").unwrap();
+    acceptance.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(owner);
+    let (failure, absent) = observation.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(
+      matches!(&failure, SocketError::Io(error)
+        if error.kind() == std::io::ErrorKind::ConnectionAborted),
+      "{failure:?}"
+    );
+    assert!(absent, "request cancellation must not race endpoint unlink");
+    match operation.read_to_end(&mut client, 1) {
+      Ok(body) => assert!(body.is_empty()),
+      Err(error) => {
+        let failure = Failure::transport(error);
+        assert_eq!(failure.kind, FailureKind::ClosedTransport, "{failure:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn an_existing_own_endpoint_cannot_authorize_completion_attribution() {
+    let (directory, initial, listener) = endpoint();
+    let id = new_id().unwrap();
+    let path = initial.with_file_name(format!("{id}.sock"));
+    std::fs::rename(initial, &path).unwrap();
+    let mut startup = Startup::Spawned {
+      id: id.clone(),
+      process: gated_helper(None),
+    };
+    release_helper(&mut startup, 1);
+    let Startup::Spawned { process, .. } = &mut startup else {
+      unreachable!()
+    };
+    let outcome = complete_helper(process);
+    let server = std::thread::spawn(move || {
+      let mut stream = accept(listener).unwrap();
+      Operation::new(None, Cancellation::None)
+        .read_to_end(&mut stream, REQUEST_LIMIT)
+        .unwrap();
+      // An unsuccessful unlink leaves precisely this observable state.
+    });
+    let failure = inspect(&path, &id, None).unwrap_err();
+    server.join().unwrap();
+    assert!(std::fs::symlink_metadata(&path)
+      .unwrap()
+      .file_type()
+      .is_socket());
+    let failure = startup.resolve_disconnection(
+      failure,
+      Some(outcome),
+      &directory.0,
+      Instant::now() + Duration::from_secs(1),
+    );
+    assert_eq!(failure.kind, FailureKind::ClosedSession(id));
+    assert_eq!(failure.kind.wire(), (1, "control_unavailable"));
+  }
+
+  #[test]
+  fn owner_drop_preserves_regular_and_foreign_socket_replacements() {
+    for socket in [false, true] {
+      let (_directory, path, listener) = endpoint();
+      let (completion, mut lifetime) = UnixStream::pair().unwrap();
+      let worker = std::thread::spawn(move || {
+        let _listener = listener;
+        Operation::new(None, Cancellation::None)
+          .read_to_end(&mut lifetime, 1)
+          .unwrap();
+      });
+      let owner = owner_record(&path, (completion, worker));
+      std::fs::remove_file(&path).unwrap();
+      let replacement = if socket {
+        Some(UnixListener::bind(&path).unwrap())
+      } else {
+        std::fs::write(&path, b"replacement").unwrap();
+        None
+      };
+      std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+      let metadata = std::fs::symlink_metadata(&path).unwrap();
+      let identity = (metadata.dev(), metadata.ino());
+      assert!(retire_socket(&path, owner.socket_identity).is_err());
+      drop(owner);
+      let metadata = std::fs::symlink_metadata(&path).unwrap();
+      assert_eq!((metadata.dev(), metadata.ino()), identity);
+      if let Some(listener) = replacement {
+        drop(UnixStream::connect(&path).unwrap());
+        assert!(
+          accept(listener).is_some(),
+          "foreign endpoint remains reachable"
+        );
+      } else {
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+      }
+    }
+  }
 
   struct Directory(PathBuf);
 
@@ -1195,6 +1718,440 @@ mod tests {
       target: None,
       termination: None,
     }
+  }
+
+  fn gated_helper(log: Option<&File>) -> ManagedProcess {
+    let mut command = Command::new("sh");
+    command
+      .args([
+        "-c",
+        "read status; printf child-startup-diagnostic >&2; exit \"$status\"",
+      ])
+      .stdin(Stdio::piped())
+      .stdout(Stdio::null())
+      .stderr(log.map_or_else(Stdio::null, |file| Stdio::from(file.try_clone().unwrap())));
+    ManagedProcess::new(command.spawn().unwrap())
+  }
+
+  fn complete_helper(process: &mut ManagedProcess) -> crate::runner::RunOutcome {
+    helper_outcome(
+      process
+        .wait_until(Instant::now() + Duration::from_secs(2))
+        .unwrap()
+        .unwrap(),
+    )
+  }
+
+  fn release_helper(startup: &mut Startup, status: u8) {
+    let Startup::Spawned { process, .. } = startup else {
+      panic!("owned helper")
+    };
+    writeln!(process.child.stdin.take().unwrap(), "{status}").unwrap();
+  }
+
+  fn closing_endpoint(path: &Path, id: &str, listener: UnixListener) -> Failure {
+    let endpoint = path.to_owned();
+    let server = std::thread::spawn(move || {
+      let mut stream = accept(listener).unwrap();
+      Operation::new(None, Cancellation::None)
+        .read_to_end(&mut stream, REQUEST_LIMIT)
+        .unwrap();
+      std::fs::remove_file(endpoint).unwrap();
+      // EOF without a reply, exactly as Owner Drop can cancel an accepted RPC.
+    });
+    let failure = inspect(path, id, None).unwrap_err();
+    server.join().unwrap();
+    assert_eq!(failure.kind, FailureKind::ClosedSession(id.to_owned()));
+    failure
+  }
+
+  #[test]
+  fn own_endpoint_eof_before_natural_exit_preserves_outcome_and_final_logs() {
+    for status in [0u8, 1, 4] {
+      let (directory, initial, listener) = endpoint();
+      let id = new_id().unwrap();
+      let path = initial.with_file_name(format!("{id}.sock"));
+      std::fs::rename(initial, &path).unwrap();
+      let mut log = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.0.join(format!("{id}.log")))
+        .unwrap();
+      let mut startup = Startup::Spawned {
+        id: id.clone(),
+        process: gated_helper(Some(&log)),
+      };
+      let failure = closing_endpoint(&path, &id, listener);
+      let Startup::Spawned { process, .. } = &mut startup else {
+        unreachable!()
+      };
+      assert!(
+        process.try_wait().unwrap().is_none(),
+        "EOF precedes helper OS completion"
+      );
+      release_helper(&mut startup, status);
+      let failure = startup.resolve_disconnection(
+        failure,
+        None,
+        &directory.0,
+        Instant::now() + Duration::from_secs(2),
+      );
+      let expected = if status == 4 {
+        "startup_timeout"
+      } else {
+        "startup_failed"
+      };
+      assert_eq!(failure.kind.wire().1, expected, "{failure:?}");
+      std::fs::remove_file(directory.0.join(format!("{id}.log"))).unwrap();
+      assert!(log_tail(&mut log).contains("child-startup-diagnostic"));
+      assert_eq!(
+        failure.report(true, Some(&mut log)),
+        if status == 4 { 4 } else { 1 }
+      );
+    }
+  }
+
+  #[test]
+  fn natural_helper_exit_does_not_hide_malformed_or_unsafe_ipc() {
+    for malformed in [true, false] {
+      let (directory, initial, listener) = endpoint();
+      let id = new_id().unwrap();
+      let path = initial.with_file_name(format!("{id}.sock"));
+      std::fs::rename(initial, &path).unwrap();
+      let mut startup = Startup::Spawned {
+        id: id.clone(),
+        process: gated_helper(None),
+      };
+      let failure = if malformed {
+        let endpoint = path.clone();
+        let server = std::thread::spawn(move || {
+          let mut stream = accept(listener).unwrap();
+          let operation = Operation::new(None, Cancellation::None);
+          operation.read_to_end(&mut stream, REQUEST_LIMIT).unwrap();
+          operation.write_all(&mut stream, b"{").unwrap();
+          std::fs::remove_file(endpoint).unwrap();
+        });
+        let failure = inspect(&path, &id, None).unwrap_err();
+        server.join().unwrap();
+        failure
+      } else {
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"untrusted state").unwrap();
+        let failure = inspect(&path, &id, None).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        failure
+      };
+      release_helper(&mut startup, 1);
+      let Startup::Spawned { process, .. } = &mut startup else {
+        unreachable!()
+      };
+      let outcome = complete_helper(process);
+      let failure = startup.resolve_disconnection(
+        failure,
+        Some(outcome),
+        &directory.0,
+        Instant::now() + Duration::from_secs(1),
+      );
+      assert_eq!(failure.kind, FailureKind::Control, "{failure:?}");
+    }
+  }
+
+  #[test]
+  fn a_foreign_disconnect_cannot_be_attributed_to_the_owned_helper() {
+    let (directory, _, _) = endpoint();
+    let mut startup = Startup::Spawned {
+      id: new_id().unwrap(),
+      process: gated_helper(None),
+    };
+    release_helper(&mut startup, 1);
+    let Startup::Spawned { process, .. } = &mut startup else {
+      unreachable!()
+    };
+    let outcome = complete_helper(process);
+    let foreign = new_id().unwrap();
+    let failure = startup.resolve_disconnection(
+      Failure::new(FailureKind::ClosedSession(foreign.clone()), "peer closed"),
+      Some(outcome),
+      &directory.0,
+      Instant::now() + Duration::from_secs(1),
+    );
+    assert_eq!(failure.kind, FailureKind::ClosedSession(foreign));
+  }
+
+  #[test]
+  fn natural_exit_observation_is_bounded_and_never_reaps_on_timeout() {
+    let mut child = gated_helper(None);
+    let deadline = Instant::now() + Duration::from_millis(100);
+    assert!(child.wait_until(deadline).unwrap().is_none());
+    assert!(Instant::now() >= deadline);
+    writeln!(child.child.stdin.take().unwrap(), "1").unwrap();
+    let status = child
+      .wait_until(Instant::now() + Duration::from_secs(2))
+      .unwrap()
+      .unwrap();
+    assert_eq!(status.code(), Some(1));
+  }
+
+  fn precreated_log(directory: &Path, id: &str) -> File {
+    OpenOptions::new()
+      .read(true)
+      .write(true)
+      .create_new(true)
+      .mode(0o600)
+      .custom_flags(libc::O_NOFOLLOW)
+      .open(directory.join(format!("{id}.log")))
+      .unwrap()
+  }
+
+  #[test]
+  fn capture_lease_preserves_an_active_marker_and_the_final_tail() {
+    let (directory, _, _) = endpoint();
+    let id = new_id().unwrap();
+    let path = directory.0.join(format!("{id}.log"));
+    let mut retained = precreated_log(&directory.0, &id);
+    let mut helper = gated_helper(None);
+    writeln!(helper.child.stdin.take().unwrap(), "1").unwrap();
+    complete_helper(&mut helper);
+    let lease = OpenOptions::new()
+      .read(true)
+      .write(true)
+      .open(&path)
+      .unwrap();
+    assert_eq!(
+      unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+      0,
+    );
+    let mut collector = lease.try_clone().unwrap();
+    drop(lease);
+    assert!(!reclaim_finished_capture(&retained, &path).unwrap());
+    assert!(path.exists(), "an empty active marker is not an orphan");
+    collector.write_all(b"final child diagnostic").unwrap();
+    remove_original_log(&collector, &path).unwrap();
+    assert!(!reclaim_finished_capture(&retained, &path).unwrap());
+    drop(collector);
+    wait_for_cleanup(
+      &directory.0.join(format!("{id}.sock")),
+      &id,
+      Instant::now() + Duration::from_secs(2),
+      CleanupProof::Spawned {
+        process: &mut helper,
+        log: &retained,
+      },
+    )
+    .unwrap();
+    assert_eq!(log_tail(&mut retained), "final child diagnostic");
+  }
+
+  #[test]
+  fn capture_reclamation_preserves_foreign_replacements_and_the_original_failure() {
+    enum Replacement {
+      Regular,
+      Symlink,
+      Socket,
+    }
+    for replacement in [
+      Replacement::Regular,
+      Replacement::Symlink,
+      Replacement::Socket,
+    ] {
+      let (directory, _, _) = endpoint();
+      let id = new_id().unwrap();
+      let foreign_id = new_id().unwrap();
+      let path = directory.0.join(format!("{id}.log"));
+      let target = directory.0.join("foreign.data");
+      let mut log = precreated_log(&directory.0, &id);
+      log.write_all(b"original diagnostic").unwrap();
+      let mut startup = Startup::Spawned {
+        id: id.clone(),
+        process: gated_helper(None),
+      };
+      let failure = foreign_terminal_failure(&mut startup, &directory.0, &foreign_id);
+      std::fs::remove_file(&path).unwrap();
+      std::fs::write(&target, b"foreign").unwrap();
+      let listener = match replacement {
+        Replacement::Regular => {
+          std::fs::write(&path, b"foreign").unwrap();
+          std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+          None
+        }
+        Replacement::Symlink => {
+          std::os::unix::fs::symlink(&target, &path).unwrap();
+          None
+        }
+        Replacement::Socket => {
+          let listener = UnixListener::bind(&path).unwrap();
+          std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+          Some(listener)
+        }
+      };
+      let Startup::Spawned { process, .. } = &mut startup else {
+        unreachable!()
+      };
+      cleanup_spawned(&id, process, &failure, &directory.0, &log).unwrap();
+      assert_eq!(failure.kind.wire(), (1, "startup_failed"));
+      assert_eq!(
+        failure.kind,
+        FailureKind::Terminated {
+          session_id: foreign_id,
+          outcome: crate::runner::RunOutcome::Exited(7),
+        },
+      );
+      assert_eq!(log_tail(&mut log), "original diagnostic");
+      if let Some(listener) = listener {
+        drop(UnixStream::connect(&path).unwrap());
+        assert!(accept(listener).is_some());
+      } else {
+        assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
+      }
+    }
+  }
+
+  fn foreign_terminal_failure(
+    startup: &mut Startup,
+    directory: &Path,
+    foreign_id: &str,
+  ) -> Failure {
+    let mut snapshot = session_record(foreign_id, &directory.join("fixture.sock"));
+    snapshot.termination = Some(crate::runner::RunOutcome::Exited(7));
+    let identity = crate::session::Identity {
+      bytes: snapshot.identity.clone(),
+      cwd: snapshot.cwd.clone(),
+    };
+    startup
+      .observed(
+        Ok(Some(snapshot)),
+        &identity,
+        directory,
+        Instant::now() + Duration::from_secs(2),
+      )
+      .unwrap_err()
+  }
+
+  #[test]
+  fn foreign_terminal_snapshot_stops_the_owned_live_helper_and_preserves_its_error() {
+    let (directory, initial, listener) = endpoint();
+    let id = new_id().unwrap();
+    let foreign_id = new_id().unwrap();
+    let path = initial.with_file_name(format!("{id}.sock"));
+    std::fs::rename(initial, &path).unwrap();
+    let log = precreated_log(&directory.0, &id);
+    let mut startup = Startup::Spawned {
+      id: id.clone(),
+      process: gated_helper(None),
+    };
+    let failure = foreign_terminal_failure(&mut startup, &directory.0, &foreign_id);
+    let Startup::Spawned { process, .. } = &mut startup else {
+      unreachable!()
+    };
+    assert!(process.try_wait().unwrap().is_none());
+    let pid = process.child.id();
+    let (stopped, stopping) = mpsc::channel();
+    let endpoint = path.clone();
+    let expected_request = format!("stop {id}");
+    let server = std::thread::spawn(move || {
+      let mut stream = accept(listener).unwrap();
+      let operation = Operation::new(None, Cancellation::None);
+      let request = operation.read_to_end(&mut stream, REQUEST_LIMIT).unwrap();
+      assert_eq!(request, expected_request.as_bytes());
+      std::fs::remove_file(endpoint).unwrap();
+      operation.write_all(&mut stream, b"stopping").unwrap();
+      // Only this retained fixture child can be signaled; it is not reaped
+      // until this exact private endpoint has accepted its stop request.
+      assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+      stopped.send(()).unwrap();
+    });
+    cleanup_spawned(&id, process, &failure, &directory.0, &log).unwrap();
+    stopping.recv_timeout(Duration::from_secs(2)).unwrap();
+    server.join().unwrap();
+    let status = process
+      .wait_until(Instant::now() + Duration::from_secs(2))
+      .unwrap()
+      .unwrap();
+    assert_eq!(
+      std::os::unix::process::ExitStatusExt::signal(&status),
+      Some(libc::SIGTERM),
+    );
+    assert_eq!(
+      failure.kind,
+      FailureKind::Terminated {
+        session_id: foreign_id,
+        outcome: crate::runner::RunOutcome::Exited(7),
+      },
+    );
+    assert_eq!(failure.kind.wire(), (1, "startup_failed"));
+  }
+
+  #[test]
+  fn foreign_terminal_before_own_endpoint_cancels_only_the_retained_helper() {
+    let (directory, initial, foreign_listener) = endpoint();
+    let id = new_id().unwrap();
+    let foreign_id = new_id().unwrap();
+    let foreign_path = initial.with_file_name(format!("{foreign_id}.sock"));
+    std::fs::rename(initial, &foreign_path).unwrap();
+    let log = precreated_log(&directory.0, &id);
+    let mut startup = Startup::Spawned {
+      id: id.clone(),
+      process: gated_helper(None),
+    };
+    let failure = foreign_terminal_failure(&mut startup, &directory.0, &foreign_id);
+    let Startup::Spawned { process, .. } = &mut startup else {
+      unreachable!()
+    };
+    assert!(process.try_wait().unwrap().is_none());
+    cleanup_spawned(&id, process, &failure, &directory.0, &log).unwrap();
+    assert!(!directory.0.join(format!("{id}.log")).exists());
+    let status = process.try_wait().unwrap().unwrap();
+    assert_eq!(
+      std::os::unix::process::ExitStatusExt::signal(&status),
+      Some(libc::SIGKILL),
+    );
+    assert_eq!(
+      failure.kind,
+      FailureKind::Terminated {
+        session_id: foreign_id,
+        outcome: crate::runner::RunOutcome::Exited(7),
+      },
+    );
+    assert_eq!(failure.kind.wire(), (1, "startup_failed"));
+    drop(UnixStream::connect(&foreign_path).unwrap());
+    assert!(accept(foreign_listener).is_some());
+  }
+
+  #[test]
+  fn missing_endpoint_cancellation_settles_the_existing_passive_observer() {
+    let (directory, initial, listener) = endpoint();
+    let id = new_id().unwrap();
+    let path = initial.with_file_name(format!("{id}.sock"));
+    std::fs::rename(initial, &path).unwrap();
+    let log = precreated_log(&directory.0, &id);
+    let mut startup = Startup::Spawned {
+      id: id.clone(),
+      process: gated_helper(None),
+    };
+    let failure = closing_endpoint(&path, &id, listener);
+    let failure = startup.resolve_disconnection(
+      failure,
+      None,
+      &directory.0,
+      Instant::now() + Duration::from_millis(100),
+    );
+    let Startup::Spawned { process, .. } = &mut startup else {
+      unreachable!()
+    };
+    assert!(process.observer.is_some(), "natural exit is still pending");
+    cleanup_spawned(&id, process, &failure, &directory.0, &log).unwrap();
+    let status = process.try_wait().unwrap().unwrap();
+    assert_eq!(
+      std::os::unix::process::ExitStatusExt::signal(&status),
+      Some(libc::SIGKILL),
+    );
+    assert_eq!(failure.kind, FailureKind::ClosedSession(id));
+    assert_eq!(failure.kind.wire(), (1, "control_unavailable"));
   }
 
   #[test]
@@ -1268,28 +2225,50 @@ mod tests {
 
   #[test]
   fn completed_helper_rejects_its_own_stale_ready_snapshot_but_accepts_a_live_winner() {
-    let id = new_id().unwrap();
-    let mut snapshot = session_record(&id, Path::new("/tmp/control.sock"));
-    snapshot.primary_route = Some(Route {
-      local_port: 5173,
-      url: "https://fixture.ts.net:5173/".into(),
-    });
-    let mut process = Command::new("/bin/sh")
-      .args(["-c", "exit 0"])
-      .spawn()
-      .unwrap();
-    assert!(process.wait().unwrap().success());
-    let startup = Startup::Spawned { id, process };
-    let failure = startup.candidate(snapshot.clone(), true).unwrap_err();
-    assert_eq!(
-      failure.kind,
-      FailureKind::Terminated(crate::runner::RunOutcome::Exited(0))
-    );
-
-    snapshot.session_id = new_id().unwrap();
-    let winner = startup.candidate(snapshot, true).unwrap();
-    assert!(winner.reused);
-    assert!(matches!(winner.session.readiness(), Readiness::Ready));
+    for status in [0u8, 1, 4] {
+      let id = new_id().unwrap();
+      let mut snapshot = session_record(&id, Path::new("/tmp/control.sock"));
+      snapshot.primary_route = Some(Route {
+        local_port: 5173,
+        url: "https://fixture.ts.net:5173/".into(),
+      });
+      let identity = crate::session::Identity {
+        bytes: snapshot.identity.clone(),
+        cwd: snapshot.cwd.clone(),
+      };
+      let mut startup = Startup::Spawned {
+        id,
+        process: gated_helper(None),
+      };
+      release_helper(&mut startup, status);
+      let Startup::Spawned { process, .. } = &mut startup else {
+        unreachable!()
+      };
+      let outcome = complete_helper(process);
+      let deadline = Instant::now() + Duration::from_secs(1);
+      let failure = startup
+        .observed(
+          Ok(Some(snapshot.clone())),
+          &identity,
+          Path::new("/tmp"),
+          deadline,
+        )
+        .unwrap_err();
+      assert_eq!(
+        failure.kind,
+        FailureKind::Terminated {
+          session_id: snapshot.session_id.clone(),
+          outcome,
+        },
+      );
+      snapshot.session_id = new_id().unwrap();
+      let winner = startup
+        .observed(Ok(Some(snapshot)), &identity, Path::new("/tmp"), deadline)
+        .unwrap()
+        .unwrap();
+      assert!(winner.reused);
+      assert!(matches!(winner.session.readiness(), Readiness::Ready));
+    }
   }
 
   #[test]
@@ -1349,9 +2328,29 @@ mod tests {
     let started = Instant::now();
     let failure =
       request(&path, "inspect", Some(started + Duration::from_millis(100))).unwrap_err();
-    assert_eq!(failure.kind, FailureKind::Control);
+    assert_eq!(failure.kind, FailureKind::ControlTimedOut);
+    assert_eq!(failure.kind.wire(), (1, "control_unavailable"));
     assert!(started.elapsed() < Duration::from_secs(1));
     let _ = stop.send(());
+    server.join().unwrap();
+  }
+
+  #[test]
+  fn cleanup_inspection_deadline_retains_the_stop_timeout_class() {
+    let (_directory, path, listener) = endpoint();
+    let id = new_id().unwrap();
+    let (release, released) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+      let mut stream = accept(listener).unwrap();
+      Operation::new(None, Cancellation::None)
+        .read_to_end(&mut stream, REQUEST_LIMIT)
+        .unwrap();
+      let _ = released.recv_timeout(Duration::from_secs(2));
+    });
+    let failure =
+      endpoint_pending(&path, &id, Instant::now() + Duration::from_millis(100)).unwrap_err();
+    assert_eq!(failure.kind.wire(), (4, "stop_timeout"), "{failure:?}");
+    release.send(()).unwrap();
     server.join().unwrap();
   }
 

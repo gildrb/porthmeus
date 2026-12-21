@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1083,7 +1083,7 @@ fn startup_failure_is_one_json_error_with_child_log_tail() {
   ]);
   let failed = json_output(command, 1);
   assert_eq!(failed["schema_version"], 1);
-  assert_eq!(failed["error"]["code"], "startup_failed");
+  assert_eq!(failed["error"]["code"], "startup_failed", "{failed}");
   assert!(failed["error"]["logs"]
     .as_str()
     .expect("log tail")
@@ -1142,9 +1142,121 @@ fn managed_logs_are_bounded_and_removed_after_hard_kill() {
     );
   }
   wait_until(|| !log.exists());
+  let listed = json_output(fixture.api(&["list", "--json"]), 0);
+  assert!(listed["sessions"]
+    .as_array()
+    .expect("session array")
+    .is_empty());
   fixture.prune_registry();
   fixture.assert_clean(false);
   assert!(running(fixture.backend.child.id()));
+}
+
+#[test]
+fn actual_log_collector_never_retires_an_endpoint_it_does_not_own() {
+  use std::os::unix::process::CommandExt;
+
+  enum Replacement {
+    Regular,
+    Symlink,
+    Socket,
+  }
+  struct Collector(Child);
+  impl Drop for Collector {
+    fn drop(&mut self) {
+      let _ = self.0.kill();
+      let _ = self.0.wait();
+    }
+  }
+  for replacement in [
+    Replacement::Regular,
+    Replacement::Symlink,
+    Replacement::Socket,
+  ] {
+    let fixture = Fixture::new();
+    let control = fixture
+      .directory
+      .join(format!("porthmeus-control-{}", unsafe { libc::geteuid() },));
+    fs::create_dir(&control).expect("private collector state");
+    fs::set_permissions(&control, fs::Permissions::from_mode(0o700)).expect("private state mode");
+    let id = "22222222222222222222222222222222";
+    let log_path = control.join(format!("{id}.log"));
+    let lease = fs::OpenOptions::new()
+      .read(true)
+      .write(true)
+      .create_new(true)
+      .mode(0o600)
+      .open(&log_path)
+      .expect("precreated capture");
+    let mut retained = fs::File::open(&log_path).expect("independent retained capture");
+    assert_eq!(
+      unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+      0,
+    );
+    let endpoint = control.join(format!("{id}.sock"));
+    let target = control.join("foreign.data");
+    fs::write(&target, b"foreign endpoint").expect("foreign file");
+    let listener = match replacement {
+      Replacement::Regular => {
+        fs::write(&endpoint, b"foreign endpoint").expect("replacement endpoint file");
+        None
+      }
+      Replacement::Symlink => {
+        std::os::unix::fs::symlink(&target, &endpoint).expect("replacement endpoint symlink");
+        None
+      }
+      Replacement::Socket => Some(
+        std::os::unix::net::UnixListener::bind(&endpoint).expect("replacement endpoint socket"),
+      ),
+    };
+    let (completion, inherited) =
+      std::os::unix::net::UnixStream::pair().expect("collector lifetime");
+    let inherited_fd = inherited.as_raw_fd().to_string();
+    let mut command = fixture.api(&["--porthmeus-log", id, &inherited_fd]);
+    command
+      .stdin(Stdio::piped())
+      .stdout(Stdio::from(lease))
+      .stderr(Stdio::null());
+    unsafe {
+      command.pre_exec(move || {
+        if libc::fcntl(inherited.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+          return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+      });
+    }
+    let mut collector = Collector(command.spawn().expect("actual collector process"));
+    drop(command);
+    let mut input = collector.0.stdin.take().expect("collector input");
+    input
+      .write_all(b"collector-final-tail")
+      .expect("collector diagnostic");
+    drop(input);
+    drop(completion);
+    assert!(collector.0.wait().expect("collector completion").success());
+    assert!(!log_path.exists(), "collector retires its own capture");
+    let mut tail = String::new();
+    retained
+      .read_to_string(&mut tail)
+      .expect("retained final tail");
+    assert_eq!(tail, "collector-final-tail");
+    if let Some(listener) = listener {
+      drop(std::os::unix::net::UnixStream::connect(&endpoint).expect("foreign endpoint survives"));
+      listener
+        .set_nonblocking(true)
+        .expect("bounded foreign acceptance");
+      wait_until(|| listener.accept().is_ok());
+    } else {
+      assert_eq!(
+        fs::read(&endpoint).expect("foreign endpoint survives"),
+        b"foreign endpoint"
+      );
+    }
+    assert!(
+      running(fixture.backend.child.id()),
+      "external server is untouched"
+    );
+  }
 }
 
 #[test]
@@ -1539,6 +1651,14 @@ fn managed_completion_cleans_logs_and_endpoint_without_killing_escaped_writer() 
       }
     } else {
       json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+    }
+    if hard_kill {
+      wait_until(|| !log.exists());
+      let listed = json_output(fixture.api(&["list", "--json"]), 0);
+      assert!(listed["sessions"]
+        .as_array()
+        .expect("session array")
+        .is_empty());
     }
     wait_until(|| !log.exists() && !endpoint.exists());
     assert!(
