@@ -59,6 +59,11 @@ Each row shows its Porthmeus URL, working directory, and command. `x` stops the 
 - Session lock files remain on disk so concurrent launches always lock the same inode; they hold no running process or RAM after the session ends. Pre-upgrade sessions with a published registry record are reused where their command and working directory can be identified, but gain idle expiry and guardians only after a normal restart
 - On Unix-socket builds, Tailscale 1.106 checks the whole Serve config for filesystem-path and Unix-socket routes, even another service's. Submitting that config requires root; `--operator` alone does not grant this permission. Porthmeus fails without changing existing routes. Inspect `tailscale serve status --json` and ask the owning service's administrator to expose it over loopback TCP instead, or arrange publication with the required root privilege. Porthmeus never removes another service's routes or elevates privileges automatically.
 
+## Code style
+
+Rust uses two spaces and a strict 100-character line limit, including comments and strings.
+Check before submitting: `cargo fmt --check && sh scripts/check-style.sh`.
+
 ## References
 
 | Subject | Where |

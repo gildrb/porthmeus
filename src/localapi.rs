@@ -13,9 +13,9 @@ use std::time::Duration;
 /// Where tailscaled listens: Linux distributions, then the open-source
 /// macOS daemon. The macOS GUI app has no socket; Porthmeus uses its CLI.
 const SOCKETS: [&str; 3] = [
-    "/run/tailscale/tailscaled.sock",
-    "/var/run/tailscale/tailscaled.sock",
-    "/var/run/tailscaled.socket",
+  "/run/tailscale/tailscaled.sock",
+  "/var/run/tailscale/tailscaled.sock",
+  "/var/run/tailscaled.socket",
 ];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -27,285 +27,287 @@ const SET_ATTEMPTS: u64 = 4;
 const WATCH_MASK: u32 = 1 << 1;
 
 pub struct LocalApi {
-    socket: PathBuf,
+  socket: PathBuf,
 }
 
 struct Response {
-    status: u16,
-    etag: Option<String>,
-    body: Vec<u8>,
+  status: u16,
+  etag: Option<String>,
+  body: Vec<u8>,
 }
 
 /// A foreground Serve route. tailscaled deletes it when this connection
 /// closes, including when Porthmeus is killed outright.
 pub struct Session {
-    stream: UnixStream,
+  stream: UnixStream,
 }
 
 #[derive(Deserialize)]
 struct Notify {
-    #[serde(rename = "SessionID", default)]
-    session_id: String,
+  #[serde(rename = "SessionID", default)]
+  session_id: String,
 }
 
 impl LocalApi {
-    pub fn discover() -> Option<Self> {
-        SOCKETS.iter().find_map(|path| {
-            let is_socket = std::fs::metadata(path)
-                .map(|metadata| metadata.file_type().is_socket())
-                .unwrap_or(false);
-            is_socket.then(|| Self {
-                socket: PathBuf::from(path),
-            })
-        })
-    }
+  pub fn discover() -> Option<Self> {
+    SOCKETS.iter().find_map(|path| {
+      let is_socket = std::fs::metadata(path)
+        .map(|metadata| metadata.file_type().is_socket())
+        .unwrap_or(false);
+      is_socket.then(|| Self {
+        socket: PathBuf::from(path),
+      })
+    })
+  }
 
-    pub fn status(&self) -> Result<String, String> {
-        let response = self.exchange("GET", "/localapi/v0/status?peers=false", None, None)?;
-        expect_ok(&response, "status")?;
-        String::from_utf8(response.body).map_err(|error| format!("parse status: {error}"))
-    }
+  pub fn status(&self) -> Result<String, String> {
+    let response = self.exchange("GET", "/localapi/v0/status?peers=false", None, None)?;
+    expect_ok(&response, "status")?;
+    String::from_utf8(response.body).map_err(|error| format!("parse status: {error}"))
+  }
 
-    /// The Serve config JSON and its ETag.
-    pub fn serve_config(&self) -> Result<(String, String), String> {
-        let response = self.exchange("GET", "/localapi/v0/serve-config", None, None)?;
-        expect_ok(&response, "Serve config")?;
-        let etag = response
-            .etag
-            .ok_or("read Serve config: tailscaled sent no ETag")?;
-        let body = String::from_utf8(response.body)
-            .map_err(|error| format!("parse Serve config: {error}"))?;
-        Ok((body, etag))
-    }
+  /// The Serve config JSON and its ETag.
+  pub fn serve_config(&self) -> Result<(String, String), String> {
+    let response = self.exchange("GET", "/localapi/v0/serve-config", None, None)?;
+    expect_ok(&response, "Serve config")?;
+    let etag = response
+      .etag
+      .ok_or("read Serve config: tailscaled sent no ETag")?;
+    let body =
+      String::from_utf8(response.body).map_err(|error| format!("parse Serve config: {error}"))?;
+    Ok((body, etag))
+  }
 
-    /// Opens a watch session and adds every route in `routes` as its
-    /// foreground routes, retrying when another client changed the config.
-    pub fn open_route(&self, routes: &[PublishedRoute]) -> Result<Session, String> {
-        let (stream, session_id) = self.watch()?;
-        for attempt in 1..=SET_ATTEMPTS {
-            let (config, etag) = self.serve_config()?;
-            let configured = crate::tailscale::parse_serve_config(&config)?;
-            for route in routes {
-                if configured.uses_port(route.https_port) {
-                    return Err(format!(
-                        "HTTPS port {} is already configured in Tailscale Serve; choose another with --https",
-                        route.https_port
-                    ));
-                }
-            }
-            let body = with_foreground_routes(&config, &session_id, routes)?;
-            let response = self.exchange(
-                "POST",
-                "/localapi/v0/serve-config",
-                Some(&etag),
-                Some(body.as_bytes()),
-            )?;
-            match response.status {
-                200 => {
-                    stream
-                        .set_nonblocking(true)
-                        .map_err(|error| format!("configure Serve session: {error}"))?;
-                    return Ok(Session { stream });
-                }
-                // Another client changed the config between read and write.
-                412 if attempt < SET_ATTEMPTS => {
-                    std::thread::sleep(Duration::from_millis(100 * attempt));
-                }
-                _ => return Err(serve_failure(&response)),
-            }
+  /// Opens a watch session and adds every route in `routes` as its
+  /// foreground routes, retrying when another client changed the config.
+  pub fn open_route(&self, routes: &[PublishedRoute]) -> Result<Session, String> {
+    let (stream, session_id) = self.watch()?;
+    for attempt in 1..=SET_ATTEMPTS {
+      let (config, etag) = self.serve_config()?;
+      let configured = crate::tailscale::parse_serve_config(&config)?;
+      for route in routes {
+        if configured.uses_port(route.https_port) {
+          return Err(format!(
+            "HTTPS port {} is already configured in Tailscale Serve; choose another with --https",
+            route.https_port
+          ));
         }
-
-        Err("set Serve config: the config kept changing; try again".to_string())
-    }
-
-    fn connect(&self) -> Result<UnixStream, String> {
-        let stream = UnixStream::connect(&self.socket).map_err(|error| {
-            format!(
-                "connect to tailscaled at {}: {error}",
-                self.socket.display()
-            )
-        })?;
-        stream
-            .set_read_timeout(Some(REQUEST_TIMEOUT))
-            .and_then(|()| stream.set_write_timeout(Some(REQUEST_TIMEOUT)))
-            .map_err(|error| format!("configure tailscaled socket: {error}"))?;
-        Ok(stream)
-    }
-
-    fn exchange(
-        &self,
-        method: &str,
-        path: &str,
-        if_match: Option<&str>,
-        body: Option<&[u8]>,
-    ) -> Result<Response, String> {
-        let mut stream = self.connect()?;
-        let mut request = Vec::with_capacity(256 + body.map_or(0, <[u8]>::len));
-        write!(
-            request,
-            "{method} {path} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n"
-        )
-        .and_then(|()| match if_match {
-            Some(etag) => write!(request, "If-Match: {etag}\r\n"),
-            None => Ok(()),
-        })
-        .and_then(|()| match body {
-            Some(body) => write!(
-                request,
-                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            )
-            .map(|()| request.extend_from_slice(body)),
-            None => request.write_all(b"\r\n"),
-        })
-        .map_err(|error| error.to_string())?;
-        stream
-            .write_all(&request)
-            .map_err(|error| format!("{method} {path}: {error}"))?;
-        drop(request);
-        let mut raw = Vec::new();
-        stream
-            .take(MAX_RESPONSE_BYTES as u64 + 1)
-            .read_to_end(&mut raw)
-            .map_err(|error| format!("{method} {path}: {error}"))?;
-        if raw.len() > MAX_RESPONSE_BYTES {
-            return Err(format!("{method} {path}: response too large"));
-        }
-        parse_response(raw).map_err(|error| format!("{method} {path}: {error}"))
-    }
-
-    /// Starts an IPN bus watch and returns the stream plus its session ID.
-    fn watch(&self) -> Result<(UnixStream, String), String> {
-        let mut stream = self.connect()?;
-        // Connection: close makes an error answer end the stream; a 200
-        // watch stays open for as long as the session lives.
-        write!(
-            stream,
-            "GET /localapi/v0/watch-ipn-bus?mask={WATCH_MASK} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
-        )
-        .map_err(|error| format!("watch tailscaled: {error}"))?;
-        let mut raw = Vec::with_capacity(1024);
-        let mut chunk = [0u8; 1024];
-        let first_line = loop {
-            if let Some(line) = first_notify(&raw)? {
-                break line;
-            }
-            if raw.len() > MAX_RESPONSE_BYTES {
-                return Err("watch tailscaled: response too large".to_string());
-            }
-            match stream.read(&mut chunk) {
-                Ok(0) => {
-                    let response = parse_response(raw)?;
-                    return Err(describe_failure(&response, "watch tailscaled"));
-                }
-                Ok(read) => raw.extend_from_slice(&chunk[..read]),
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(format!("watch tailscaled: {error}")),
-            }
-        };
-        let notify: Notify = serde_json::from_slice(&first_line)
-            .map_err(|error| format!("parse tailscaled notification: {error}"))?;
-        if notify.session_id.is_empty() {
-            return Err("tailscaled sent no Serve session ID".to_string());
-        }
-        stream
-            .set_read_timeout(None)
+      }
+      let body = with_foreground_routes(&config, &session_id, routes)?;
+      let response = self.exchange(
+        "POST",
+        "/localapi/v0/serve-config",
+        Some(&etag),
+        Some(body.as_bytes()),
+      )?;
+      match response.status {
+        200 => {
+          stream
+            .set_nonblocking(true)
             .map_err(|error| format!("configure Serve session: {error}"))?;
-        Ok((stream, notify.session_id))
+          return Ok(Session { stream });
+        }
+        // Another client changed the config between read and write.
+        412 if attempt < SET_ATTEMPTS => {
+          std::thread::sleep(Duration::from_millis(100 * attempt));
+        }
+        _ => return Err(serve_failure(&response)),
+      }
     }
+
+    Err("set Serve config: the config kept changing; try again".to_string())
+  }
+
+  fn connect(&self) -> Result<UnixStream, String> {
+    let stream = UnixStream::connect(&self.socket).map_err(|error| {
+      format!(
+        "connect to tailscaled at {}: {error}",
+        self.socket.display()
+      )
+    })?;
+    stream
+      .set_read_timeout(Some(REQUEST_TIMEOUT))
+      .and_then(|()| stream.set_write_timeout(Some(REQUEST_TIMEOUT)))
+      .map_err(|error| format!("configure tailscaled socket: {error}"))?;
+    Ok(stream)
+  }
+
+  fn exchange(
+    &self,
+    method: &str,
+    path: &str,
+    if_match: Option<&str>,
+    body: Option<&[u8]>,
+  ) -> Result<Response, String> {
+    let mut stream = self.connect()?;
+    let mut request = Vec::with_capacity(256 + body.map_or(0, <[u8]>::len));
+    write!(
+      request,
+      "{method} {path} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n"
+    )
+    .and_then(|()| match if_match {
+      Some(etag) => write!(request, "If-Match: {etag}\r\n"),
+      None => Ok(()),
+    })
+    .and_then(|()| match body {
+      Some(body) => write!(
+        request,
+        "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+      )
+      .map(|()| request.extend_from_slice(body)),
+      None => request.write_all(b"\r\n"),
+    })
+    .map_err(|error| error.to_string())?;
+    stream
+      .write_all(&request)
+      .map_err(|error| format!("{method} {path}: {error}"))?;
+    drop(request);
+    let mut raw = Vec::new();
+    stream
+      .take(MAX_RESPONSE_BYTES as u64 + 1)
+      .read_to_end(&mut raw)
+      .map_err(|error| format!("{method} {path}: {error}"))?;
+    if raw.len() > MAX_RESPONSE_BYTES {
+      return Err(format!("{method} {path}: response too large"));
+    }
+    parse_response(raw).map_err(|error| format!("{method} {path}: {error}"))
+  }
+
+  /// Starts an IPN bus watch and returns the stream plus its session ID.
+  fn watch(&self) -> Result<(UnixStream, String), String> {
+    let mut stream = self.connect()?;
+    // Connection: close makes an error answer end the stream; a 200
+    // watch stays open for as long as the session lives.
+    write!(
+      stream,
+      "GET /localapi/v0/watch-ipn-bus?mask={WATCH_MASK} HTTP/1.1\r\n\
+       Host: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(|error| format!("watch tailscaled: {error}"))?;
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let first_line = loop {
+      if let Some(line) = first_notify(&raw)? {
+        break line;
+      }
+      if raw.len() > MAX_RESPONSE_BYTES {
+        return Err("watch tailscaled: response too large".to_string());
+      }
+      match stream.read(&mut chunk) {
+        Ok(0) => {
+          let response = parse_response(raw)?;
+          return Err(describe_failure(&response, "watch tailscaled"));
+        }
+        Ok(read) => raw.extend_from_slice(&chunk[..read]),
+        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+        Err(error) => return Err(format!("watch tailscaled: {error}")),
+      }
+    };
+    let notify: Notify = serde_json::from_slice(&first_line)
+      .map_err(|error| format!("parse tailscaled notification: {error}"))?;
+    if notify.session_id.is_empty() {
+      return Err("tailscaled sent no Serve session ID".to_string());
+    }
+    stream
+      .set_read_timeout(None)
+      .map_err(|error| format!("configure Serve session: {error}"))?;
+    Ok((stream, notify.session_id))
+  }
 }
 
 impl Session {
-    pub fn fd(&self) -> RawFd {
-        self.stream.as_raw_fd()
-    }
+  pub fn fd(&self) -> RawFd {
+    self.stream.as_raw_fd()
+  }
 
-    /// Discards pending notifications without parsing them. Returns false
-    /// once tailscaled ended the session (restart, reset, or config change).
-    pub fn drain(&mut self) -> bool {
-        let mut buffer = [0u8; 4096];
-        loop {
-            match self.stream.read(&mut buffer) {
-                Ok(0) => return false,
-                Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return false,
-            }
-        }
+  /// Discards pending notifications without parsing them. Returns false
+  /// once tailscaled ended the session (restart, reset, or config change).
+  pub fn drain(&mut self) -> bool {
+    let mut buffer = [0u8; 4096];
+    loop {
+      match self.stream.read(&mut buffer) {
+        Ok(0) => return false,
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
+        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+        Err(_) => return false,
+      }
     }
+  }
 }
 
 /// One route Porthmeus publishes: an HTTPS port on the node, its authority,
 /// and the loopback bridge serving it.
 #[derive(Clone, Debug)]
 pub struct PublishedRoute {
-    pub https_port: u16,
-    pub authority: String,
-    pub bridge_url: String,
+  pub https_port: u16,
+  pub authority: String,
+  pub bridge_url: String,
 }
 
 /// Inserts this session's routes into the config without touching any other
 /// field: tailscaled decodes the body into its own struct, so the round trip
 /// through a generic value keeps everything it sent.
 fn with_foreground_routes(
-    config: &str,
-    session_id: &str,
-    routes: &[PublishedRoute],
+  config: &str,
+  session_id: &str,
+  routes: &[PublishedRoute],
 ) -> Result<String, String> {
-    let mut document: serde_json::Value =
-        serde_json::from_str(config).map_err(|error| format!("parse Serve config: {error}"))?;
-    if document.is_null() {
-        document = serde_json::Value::Object(serde_json::Map::new());
-    }
-    let Some(root) = document.as_object_mut() else {
-        return Err("parse Serve config: expected an object".to_string());
-    };
-    let foreground = root
-        .entry("Foreground")
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if foreground.is_null() {
-        *foreground = serde_json::Value::Object(serde_json::Map::new());
-    }
-    let Some(foreground) = foreground.as_object_mut() else {
-        return Err("parse Serve config: Foreground is not an object".to_string());
-    };
-    let mut tcp = serde_json::Map::new();
-    let mut web = serde_json::Map::new();
-    for route in routes {
-        tcp.insert(
-            route.https_port.to_string(),
-            serde_json::json!({ "HTTPS": true }),
-        );
-        web.insert(
-            route.authority.clone(),
-            serde_json::json!({ "Handlers": { "/": { "Proxy": route.bridge_url } } }),
-        );
-    }
-    foreground.insert(
-        session_id.to_string(),
-        serde_json::json!({ "TCP": tcp, "Web": web }),
+  let mut document: serde_json::Value =
+    serde_json::from_str(config).map_err(|error| format!("parse Serve config: {error}"))?;
+  if document.is_null() {
+    document = serde_json::Value::Object(serde_json::Map::new());
+  }
+  let Some(root) = document.as_object_mut() else {
+    return Err("parse Serve config: expected an object".to_string());
+  };
+  let foreground = root
+    .entry("Foreground")
+    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+  if foreground.is_null() {
+    *foreground = serde_json::Value::Object(serde_json::Map::new());
+  }
+  let Some(foreground) = foreground.as_object_mut() else {
+    return Err("parse Serve config: Foreground is not an object".to_string());
+  };
+  let mut tcp = serde_json::Map::new();
+  let mut web = serde_json::Map::new();
+  for route in routes {
+    tcp.insert(
+      route.https_port.to_string(),
+      serde_json::json!({ "HTTPS": true }),
     );
-    serde_json::to_string(&document).map_err(|error| format!("encode Serve config: {error}"))
+    web.insert(
+      route.authority.clone(),
+      serde_json::json!({ "Handlers": { "/": { "Proxy": route.bridge_url } } }),
+    );
+  }
+  foreground.insert(
+    session_id.to_string(),
+    serde_json::json!({ "TCP": tcp, "Web": web }),
+  );
+  serde_json::to_string(&document).map_err(|error| format!("encode Serve config: {error}"))
 }
 
 fn expect_ok(response: &Response, label: &str) -> Result<(), String> {
-    if response.status == 200 {
-        Ok(())
-    } else {
-        Err(describe_failure(response, &format!("read {label}")))
-    }
+  if response.status == 200 {
+    Ok(())
+  } else {
+    Err(describe_failure(response, &format!("read {label}")))
+  }
 }
 
 fn describe_failure(response: &Response, action: &str) -> String {
-    let text = String::from_utf8_lossy(&response.body);
-    let text = text.trim();
-    if response.status == 403 {
-        return format!(
-            "{action}: tailscaled denied access ({text}); an administrator can allow it with: sudo tailscale set --operator=$USER"
-        );
-    }
-    format!("{action}: tailscaled answered {} {text}", response.status)
+  let text = String::from_utf8_lossy(&response.body);
+  let text = text.trim();
+  if response.status == 403 {
+    return format!(
+      "{action}: tailscaled denied access ({text}); an administrator can allow it with: \
+       sudo tailscale set --operator=$USER"
+    );
+  }
+  format!("{action}: tailscaled answered {} {text}", response.status)
 }
 
 /// tailscaled's answer to a write it reserves for root: the whole config is
@@ -316,137 +318,148 @@ const ROOT_ONLY_REFUSAL: &str = "must be root to serve a path or Unix socket";
 /// A refused Serve config write. tailscaled decides; this only says what the
 /// caller can do about a root-only route already in the config.
 fn serve_failure(response: &Response) -> String {
-    if !is_root_only_refusal(response) {
-        return describe_failure(response, "set Serve config");
-    }
-    "set Serve config: tailscaled requires root to submit the whole Serve config while it contains a filesystem-path or Unix-socket route, even when that route belongs to another service; --operator does not grant this permission. Existing routes were left unchanged. Inspect `tailscale serve status --json`; ask the owning service's administrator to expose it over loopback TCP instead, or have an administrator publish Porthmeus's route with the required root privilege. Porthmeus will not remove other services' routes or elevate privileges automatically".to_string()
+  if !is_root_only_refusal(response) {
+    return describe_failure(response, "set Serve config");
+  }
+  "set Serve config: tailscaled requires root to submit the whole Serve config while it \
+   contains a filesystem-path or Unix-socket route, even when that route belongs to \
+   another service; --operator does not grant this permission. Existing routes were left \
+   unchanged. Inspect `tailscale serve status --json`; ask the owning service's \
+   administrator to expose it over loopback TCP instead, or have an administrator publish \
+   Porthmeus's route with the required root privilege. Porthmeus will not remove other \
+   services' routes or elevate privileges automatically"
+    .to_string()
 }
 
 /// tailscaled's refusal of a write it reserves for root.
 fn is_root_only_refusal(response: &Response) -> bool {
-    response.status == 401 && String::from_utf8_lossy(&response.body).contains(ROOT_ONLY_REFUSAL)
+  response.status == 401 && String::from_utf8_lossy(&response.body).contains(ROOT_ONLY_REFUSAL)
 }
 
 fn head_end(raw: &[u8]) -> Option<usize> {
-    raw.windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|position| position + 4)
+  raw
+    .windows(4)
+    .position(|window| window == b"\r\n\r\n")
+    .map(|position| position + 4)
 }
 
 struct Head {
-    status: u16,
-    chunked: bool,
-    etag: Option<String>,
+  status: u16,
+  chunked: bool,
+  etag: Option<String>,
 }
 
 fn parse_head(head: &[u8]) -> Result<Head, String> {
-    let text = std::str::from_utf8(head).map_err(|_| "invalid response head".to_string())?;
-    let mut lines = text.split("\r\n");
-    let status = lines
-        .next()
-        .and_then(|line| line.split(' ').nth(1))
-        .and_then(|code| code.parse().ok())
-        .ok_or("invalid response status")?;
-    let mut chunked = false;
-    let mut etag = None;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            chunked = value.eq_ignore_ascii_case("chunked");
-        } else if name.eq_ignore_ascii_case("etag") {
-            etag = Some(value.to_string());
-        }
+  let text = std::str::from_utf8(head).map_err(|_| "invalid response head".to_string())?;
+  let mut lines = text.split("\r\n");
+  let status = lines
+    .next()
+    .and_then(|line| line.split(' ').nth(1))
+    .and_then(|code| code.parse().ok())
+    .ok_or("invalid response status")?;
+  let mut chunked = false;
+  let mut etag = None;
+  for line in lines {
+    let Some((name, value)) = line.split_once(':') else {
+      continue;
+    };
+    let value = value.trim();
+    if name.eq_ignore_ascii_case("transfer-encoding") {
+      chunked = value.eq_ignore_ascii_case("chunked");
+    } else if name.eq_ignore_ascii_case("etag") {
+      etag = Some(value.to_string());
     }
-    Ok(Head {
-        status,
-        chunked,
-        etag,
-    })
+  }
+  Ok(Head {
+    status,
+    chunked,
+    etag,
+  })
 }
 
 fn parse_response(mut raw: Vec<u8>) -> Result<Response, String> {
-    let end = head_end(&raw).ok_or("truncated response")?;
-    let head = parse_head(&raw[..end])?;
-    let body = if head.chunked {
-        let (decoded, _) = decode_chunks(&raw[end..])?;
-        decoded
-    } else {
-        raw.drain(..end);
-        raw
-    };
-    Ok(Response {
-        status: head.status,
-        etag: head.etag,
-        body,
-    })
+  let end = head_end(&raw).ok_or("truncated response")?;
+  let head = parse_head(&raw[..end])?;
+  let body = if head.chunked {
+    let (decoded, _) = decode_chunks(&raw[end..])?;
+    decoded
+  } else {
+    raw.drain(..end);
+    raw
+  };
+  Ok(Response {
+    status: head.status,
+    etag: head.etag,
+    body,
+  })
 }
 
 /// Decodes complete chunks; returns the payload and whether the terminating
 /// zero-size chunk was seen.
 fn decode_chunks(mut data: &[u8]) -> Result<(Vec<u8>, bool), String> {
-    let mut payload = Vec::with_capacity(data.len());
-    loop {
-        let Some(line_end) = data.windows(2).position(|window| window == b"\r\n") else {
-            return Ok((payload, false));
-        };
-        let size_text = std::str::from_utf8(&data[..line_end]).map_err(|_| "invalid chunk size")?;
-        let size_text = size_text.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size_text, 16).map_err(|_| "invalid chunk size")?;
-        if size == 0 {
-            return Ok((payload, true));
-        }
-        let start = line_end + 2;
-        let Some(stop) = start.checked_add(size) else {
-            return Err("invalid chunk size".to_string());
-        };
-        if data.len() < stop + 2 {
-            return Ok((payload, false));
-        }
-        payload.extend_from_slice(&data[start..stop]);
-        data = &data[stop + 2..];
+  let mut payload = Vec::with_capacity(data.len());
+  loop {
+    let Some(line_end) = data.windows(2).position(|window| window == b"\r\n") else {
+      return Ok((payload, false));
+    };
+    let size_text = std::str::from_utf8(&data[..line_end]).map_err(|_| "invalid chunk size")?;
+    let size_text = size_text.split(';').next().unwrap_or_default().trim();
+    let size = usize::from_str_radix(size_text, 16).map_err(|_| "invalid chunk size")?;
+    if size == 0 {
+      return Ok((payload, true));
     }
+    let start = line_end + 2;
+    let Some(stop) = start.checked_add(size) else {
+      return Err("invalid chunk size".to_string());
+    };
+    if data.len() < stop + 2 {
+      return Ok((payload, false));
+    }
+    payload.extend_from_slice(&data[start..stop]);
+    data = &data[stop + 2..];
+  }
 }
 
 /// The first newline-terminated JSON notification of a watch response, once
 /// it has fully arrived. Non-200 answers are reported as errors by the caller
 /// after the server closes the connection.
 fn first_notify(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    let Some(end) = head_end(raw) else {
-        return Ok(None);
-    };
-    let head = parse_head(&raw[..end])?;
-    if head.status != 200 {
-        return Ok(None);
-    }
-    let payload = if head.chunked {
-        decode_chunks(&raw[end..])?.0
-    } else {
-        raw[end..].to_vec()
-    };
-    Ok(payload
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .map(|newline| payload[..newline].to_vec()))
+  let Some(end) = head_end(raw) else {
+    return Ok(None);
+  };
+  let head = parse_head(&raw[..end])?;
+  if head.status != 200 {
+    return Ok(None);
+  }
+  let payload = if head.chunked {
+    decode_chunks(&raw[end..])?.0
+  } else {
+    raw[end..].to_vec()
+  };
+  Ok(
+    payload
+      .iter()
+      .position(|byte| *byte == b'\n')
+      .map(|newline| payload[..newline].to_vec()),
+  )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::collections::HashMap;
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::fs::DirBuilderExt;
-    use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc::{self, Receiver};
-    use std::sync::{Arc, Barrier, Mutex};
-    use std::thread::{self, JoinHandle};
+  use super::*;
+  use std::collections::HashMap;
+  use std::io::{BufRead, BufReader};
+  use std::os::unix::fs::DirBuilderExt;
+  use std::os::unix::net::UnixListener;
+  use std::sync::atomic::{AtomicU64, Ordering};
+  use std::sync::mpsc::{self, Receiver};
+  use std::sync::{Arc, Barrier, Mutex};
+  use std::thread::{self, JoinHandle};
 
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    const LIMIT: Duration = Duration::from_secs(3);
-    const ROOT_ROUTES: &str = r#"{
+  static NEXT: AtomicU64 = AtomicU64::new(0);
+  const LIMIT: Duration = Duration::from_secs(3);
+  const ROOT_ROUTES: &str = concat!(
+    r#"{
         "TCP": {
             "7297": { "TCPForward": "unix:/run/rex/serve.sock" },
             "9000": { "HTTPS": true }
@@ -465,401 +478,399 @@ mod tests {
         "Services": {
             "svc:rex": {
                 "TCP": { "443": { "HTTPS": true } },
-                "Web": { "rex:443": { "Handlers": { "/": { "Proxy": "unix:/run/rex/service.sock" } } } }
+                "Web": { "rex:443": { "Handlers": { "/": { "#,
+    r#""Proxy": "unix:/run/rex/service.sock" } } } }
             }
         }
-    }"#;
+    }"#
+  );
 
-    enum Writes {
-        Accept,
-        Reject(u16),
-        ConflictOnce,
+  enum Writes {
+    Accept,
+    Reject(u16),
+    ConflictOnce,
+  }
+
+  struct State {
+    config: Vec<u8>,
+    version: u64,
+    writes: Writes,
+    submitted: Vec<serde_json::Value>,
+  }
+
+  struct FakeApi {
+    api: LocalApi,
+    state: Arc<Mutex<State>>,
+    closed: Receiver<()>,
+    server: Option<JoinHandle<()>>,
+    directory: PathBuf,
+  }
+
+  struct Request {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+  }
+
+  fn read_request(stream: &mut UnixStream) -> Request {
+    stream.set_read_timeout(Some(LIMIT)).expect("read timeout");
+    stream
+      .set_write_timeout(Some(LIMIT))
+      .expect("write timeout");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("request line");
+    let mut words = line.split_ascii_whitespace();
+    let method = words.next().expect("method").to_string();
+    let path = words.next().expect("path").to_string();
+    let mut headers = HashMap::new();
+    loop {
+      line.clear();
+      assert_ne!(reader.read_line(&mut line).expect("header"), 0);
+      if line == "\r\n" {
+        break;
+      }
+      let (name, value) = line.split_once(':').expect("header field");
+      headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
     }
-
-    struct State {
-        config: Vec<u8>,
-        version: u64,
-        writes: Writes,
-        submitted: Vec<serde_json::Value>,
+    let length = headers
+      .get("content-length")
+      .map(|value| value.parse::<usize>().expect("content length"))
+      .unwrap_or(0);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).expect("request body");
+    Request {
+      method,
+      path,
+      headers,
+      body,
     }
+  }
 
-    struct FakeApi {
-        api: LocalApi,
-        state: Arc<Mutex<State>>,
-        closed: Receiver<()>,
-        server: Option<JoinHandle<()>>,
-        directory: PathBuf,
-    }
+  fn respond(stream: &mut UnixStream, status: u16, etag: u64, body: &[u8]) {
+    write!(
+      stream,
+      "HTTP/1.1 {status} Fixture\r\nETag: \"{etag}\"\r\n\
+       Content-Length: {}\r\nConnection: close\r\n\r\n",
+      body.len()
+    )
+    .expect("response head");
+    stream.write_all(body).expect("response body");
+  }
 
-    struct Request {
-        method: String,
-        path: String,
-        headers: HashMap<String, String>,
-        body: Vec<u8>,
-    }
+  fn concurrent_route() -> serde_json::Value {
+    serde_json::json!({
+        "TCP": { "9555": { "HTTPS": true } },
+        "Web": { "node.ts.net:9555": { "Handlers": { "/": { "Path": "/srv/concurrent" } } } }
+    })
+  }
 
-    fn read_request(stream: &mut UnixStream) -> Request {
-        stream.set_read_timeout(Some(LIMIT)).expect("read timeout");
-        stream
-            .set_write_timeout(Some(LIMIT))
-            .expect("write timeout");
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader.read_line(&mut line).expect("request line");
-        let mut words = line.split_ascii_whitespace();
-        let method = words.next().expect("method").to_string();
-        let path = words.next().expect("path").to_string();
-        let mut headers = HashMap::new();
-        loop {
-            line.clear();
-            assert_ne!(reader.read_line(&mut line).expect("header"), 0);
-            if line == "\r\n" {
-                break;
-            }
-            let (name, value) = line.split_once(':').expect("header field");
-            headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
-        }
-        let length = headers
-            .get("content-length")
-            .map(|value| value.parse::<usize>().expect("content length"))
-            .unwrap_or(0);
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).expect("request body");
-        Request {
-            method,
-            path,
-            headers,
-            body,
-        }
-    }
-
-    fn respond(stream: &mut UnixStream, status: u16, etag: u64, body: &[u8]) {
-        write!(
-            stream,
-            "HTTP/1.1 {status} Fixture\r\nETag: \"{etag}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .expect("response head");
-        stream.write_all(body).expect("response body");
-    }
-
-    fn concurrent_route() -> serde_json::Value {
-        serde_json::json!({
-            "TCP": { "9555": { "HTTPS": true } },
-            "Web": { "node.ts.net:9555": { "Handlers": { "/": { "Path": "/srv/concurrent" } } } }
-        })
-    }
-
-    impl FakeApi {
-        fn new(writes: Writes) -> Self {
-            let directory = std::env::temp_dir().join(format!(
-                "pm-api-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&directory)
-                .expect("private fixture directory");
-            let socket = directory.join("api.sock");
-            let listener = UnixListener::bind(&socket).expect("fake LocalAPI");
-            let state = Arc::new(Mutex::new(State {
-                config: ROOT_ROUTES.as_bytes().to_vec(),
-                version: 1,
-                writes,
-                submitted: Vec::new(),
-            }));
-            let shared = Arc::clone(&state);
-            let (closed_tx, closed) = mpsc::channel();
-            let server = thread::spawn(move || {
-                let mut watches = Vec::new();
-                let mut next_session = 0;
-                for stream in listener.incoming() {
-                    let mut stream = stream.expect("accept LocalAPI connection");
-                    let request = read_request(&mut stream);
-                    if request.method == "STOP" {
-                        break;
-                    }
-                    assert_eq!(request.headers["host"], "local-tailscaled.sock");
-                    match (request.method.as_str(), request.path.as_str()) {
-                        ("GET", path) if path.starts_with("/localapi/v0/watch-ipn-bus?") => {
-                            next_session += 1;
-                            let session = format!("fixture-{next_session}");
-                            writeln!(
-                                stream,
-                                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{{\"SessionID\":\"{session}\"}}"
-                            )
-                            .expect("initial notification");
-                            let shared = Arc::clone(&shared);
-                            let closed_tx = closed_tx.clone();
-                            watches.push(thread::spawn(move || {
-                                let mut byte = [0];
-                                assert_eq!(stream.read(&mut byte).expect("watch closes"), 0);
-                                let mut state = shared.lock().expect("fixture state");
-                                let mut config: serde_json::Value =
-                                    serde_json::from_slice(&state.config).expect("Serve JSON");
-                                // Model tailscaled's session-scoped cleanup, not a client reset.
-                                if let Some(foreground) = config["Foreground"].as_object_mut() {
-                                    if foreground.remove(&session).is_some() {
-                                        state.config =
-                                            serde_json::to_vec(&config).expect("Serve JSON");
-                                        state.version += 1;
-                                    }
-                                }
-                                drop(state);
-                                let _ = closed_tx.send(());
-                            }));
-                        }
-                        ("GET", "/localapi/v0/serve-config") => {
-                            let state = shared.lock().expect("fixture state");
-                            respond(&mut stream, 200, state.version, &state.config);
-                        }
-                        ("POST", "/localapi/v0/serve-config") => {
-                            let mut state = shared.lock().expect("fixture state");
-                            state.submitted.push(
-                                serde_json::from_slice(&request.body)
-                                    .expect("submitted Serve JSON"),
-                            );
-                            let status = match state.writes {
-                                Writes::Reject(status) => status,
-                                Writes::ConflictOnce => {
-                                    let mut config: serde_json::Value =
-                                        serde_json::from_slice(&state.config).expect("Serve JSON");
-                                    config["Foreground"]["concurrent-owner"] = concurrent_route();
-                                    state.config = serde_json::to_vec(&config).expect("Serve JSON");
-                                    state.version += 1;
-                                    state.writes = Writes::Accept;
-                                    412
-                                }
-                                Writes::Accept => {
-                                    if request.headers.get("if-match")
-                                        != Some(&format!("\"{}\"", state.version))
-                                    {
-                                        412
-                                    } else {
-                                        state.config = request.body;
-                                        state.version += 1;
-                                        200
-                                    }
-                                }
-                            };
-                            let body: &[u8] = match status {
-                                401 => ROOT_ONLY_REFUSAL.as_bytes(),
-                                403 => b"serve config denied",
-                                412 => b"etag mismatch",
-                                200 => b"",
-                                _ => panic!("unexpected fixture status"),
-                            };
-                            respond(&mut stream, status, state.version, body);
-                        }
-                        _ => panic!("unexpected LocalAPI request"),
-                    }
+  impl FakeApi {
+    fn new(writes: Writes) -> Self {
+      let directory = std::env::temp_dir().join(format!(
+        "pm-api-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+      ));
+      std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .expect("private fixture directory");
+      let socket = directory.join("api.sock");
+      let listener = UnixListener::bind(&socket).expect("fake LocalAPI");
+      let state = Arc::new(Mutex::new(State {
+        config: ROOT_ROUTES.as_bytes().to_vec(),
+        version: 1,
+        writes,
+        submitted: Vec::new(),
+      }));
+      let shared = Arc::clone(&state);
+      let (closed_tx, closed) = mpsc::channel();
+      let server = thread::spawn(move || {
+        let mut watches = Vec::new();
+        let mut next_session = 0;
+        for stream in listener.incoming() {
+          let mut stream = stream.expect("accept LocalAPI connection");
+          let request = read_request(&mut stream);
+          if request.method == "STOP" {
+            break;
+          }
+          assert_eq!(request.headers["host"], "local-tailscaled.sock");
+          match (request.method.as_str(), request.path.as_str()) {
+            ("GET", path) if path.starts_with("/localapi/v0/watch-ipn-bus?") => {
+              next_session += 1;
+              let session = format!("fixture-{next_session}");
+              writeln!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{{\"SessionID\":\"{session}\"}}"
+              )
+              .expect("initial notification");
+              let shared = Arc::clone(&shared);
+              let closed_tx = closed_tx.clone();
+              watches.push(thread::spawn(move || {
+                let mut byte = [0];
+                assert_eq!(stream.read(&mut byte).expect("watch closes"), 0);
+                let mut state = shared.lock().expect("fixture state");
+                let mut config: serde_json::Value =
+                  serde_json::from_slice(&state.config).expect("Serve JSON");
+                // Model tailscaled's session-scoped cleanup, not a client reset.
+                if let Some(foreground) = config["Foreground"].as_object_mut() {
+                  if foreground.remove(&session).is_some() {
+                    state.config = serde_json::to_vec(&config).expect("Serve JSON");
+                    state.version += 1;
+                  }
                 }
-                for watch in watches {
-                    watch.join().expect("watch cleanup");
+                drop(state);
+                let _ = closed_tx.send(());
+              }));
+            }
+            ("GET", "/localapi/v0/serve-config") => {
+              let state = shared.lock().expect("fixture state");
+              respond(&mut stream, 200, state.version, &state.config);
+            }
+            ("POST", "/localapi/v0/serve-config") => {
+              let mut state = shared.lock().expect("fixture state");
+              state
+                .submitted
+                .push(serde_json::from_slice(&request.body).expect("submitted Serve JSON"));
+              let status = match state.writes {
+                Writes::Reject(status) => status,
+                Writes::ConflictOnce => {
+                  let mut config: serde_json::Value =
+                    serde_json::from_slice(&state.config).expect("Serve JSON");
+                  config["Foreground"]["concurrent-owner"] = concurrent_route();
+                  state.config = serde_json::to_vec(&config).expect("Serve JSON");
+                  state.version += 1;
+                  state.writes = Writes::Accept;
+                  412
                 }
-            });
-            Self {
-                api: LocalApi { socket },
-                state,
-                closed,
-                server: Some(server),
-                directory,
+                Writes::Accept => {
+                  if request.headers.get("if-match") != Some(&format!("\"{}\"", state.version)) {
+                    412
+                  } else {
+                    state.config = request.body;
+                    state.version += 1;
+                    200
+                  }
+                }
+              };
+              let body: &[u8] = match status {
+                401 => ROOT_ONLY_REFUSAL.as_bytes(),
+                403 => b"serve config denied",
+                412 => b"etag mismatch",
+                200 => b"",
+                _ => panic!("unexpected fixture status"),
+              };
+              respond(&mut stream, status, state.version, body);
             }
+            _ => panic!("unexpected LocalAPI request"),
+          }
         }
-
-        fn config(&self) -> serde_json::Value {
-            serde_json::from_slice(&self.state.lock().expect("fixture state").config)
-                .expect("Serve JSON")
+        for watch in watches {
+          watch.join().expect("watch cleanup");
         }
-
-        fn closed(&self, count: usize) {
-            for _ in 0..count {
-                self.closed.recv_timeout(LIMIT).expect("session cleanup");
-            }
-        }
+      });
+      Self {
+        api: LocalApi { socket },
+        state,
+        closed,
+        server: Some(server),
+        directory,
+      }
     }
 
-    impl Drop for FakeApi {
-        fn drop(&mut self) {
-            if let Ok(mut stream) = UnixStream::connect(&self.api.socket) {
-                let _ = stream.write_all(b"STOP / HTTP/1.1\r\n\r\n");
-            }
-            let result = self.server.take().expect("fixture server").join();
-            let _ = std::fs::remove_dir_all(&self.directory);
-            if !thread::panicking() {
-                result.expect("fake LocalAPI server");
-            }
-        }
+    fn config(&self) -> serde_json::Value {
+      serde_json::from_slice(&self.state.lock().expect("fixture state").config).expect("Serve JSON")
     }
 
-    fn route(port: u16) -> PublishedRoute {
-        PublishedRoute {
-            https_port: port,
-            authority: format!("node.ts.net:{port}"),
-            bridge_url: format!("http://127.0.0.1:{port}"),
-        }
+    fn closed(&self, count: usize) {
+      for _ in 0..count {
+        self.closed.recv_timeout(LIMIT).expect("session cleanup");
+      }
     }
+  }
 
-    fn root_routes() -> serde_json::Value {
-        serde_json::from_str(ROOT_ROUTES).expect("fixture JSON")
+  impl Drop for FakeApi {
+    fn drop(&mut self) {
+      if let Ok(mut stream) = UnixStream::connect(&self.api.socket) {
+        let _ = stream.write_all(b"STOP / HTTP/1.1\r\n\r\n");
+      }
+      let result = self.server.take().expect("fixture server").join();
+      let _ = std::fs::remove_dir_all(&self.directory);
+      if !thread::panicking() {
+        result.expect("fake LocalAPI server");
+      }
     }
+  }
 
-    #[test]
-    fn success_and_cleanup_preserve_root_owned_routes() {
-        let fake = FakeApi::new(Writes::Accept);
-        let session = fake.api.open_route(&[route(8443)]).expect("published");
-        let mut published = fake.config();
-        let own = published["Foreground"]
-            .as_object_mut()
-            .expect("foreground routes")
-            .remove("fixture-1")
-            .expect("published session");
-        assert_eq!(own["TCP"]["8443"]["HTTPS"], true);
+  fn route(port: u16) -> PublishedRoute {
+    PublishedRoute {
+      https_port: port,
+      authority: format!("node.ts.net:{port}"),
+      bridge_url: format!("http://127.0.0.1:{port}"),
+    }
+  }
+
+  fn root_routes() -> serde_json::Value {
+    serde_json::from_str(ROOT_ROUTES).expect("fixture JSON")
+  }
+
+  #[test]
+  fn success_and_cleanup_preserve_root_owned_routes() {
+    let fake = FakeApi::new(Writes::Accept);
+    let session = fake.api.open_route(&[route(8443)]).expect("published");
+    let mut published = fake.config();
+    let own = published["Foreground"]
+      .as_object_mut()
+      .expect("foreground routes")
+      .remove("fixture-1")
+      .expect("published session");
+    assert_eq!(own["TCP"]["8443"]["HTTPS"], true);
+    assert_eq!(
+      published,
+      root_routes(),
+      "all unrelated fields are unchanged"
+    );
+    drop(session);
+    fake.closed(1);
+    assert_eq!(fake.config(), root_routes(), "only this session is removed");
+    assert_eq!(fake.state.lock().expect("fixture state").submitted.len(), 1);
+  }
+
+  #[test]
+  fn permission_failure_preserves_root_owned_bytes_without_retry() {
+    for status in [401, 403] {
+      let fake = FakeApi::new(Writes::Reject(status));
+      let error = fake
+        .api
+        .open_route(&[route(8443)])
+        .err()
+        .expect("permission failure");
+      if status == 401 {
+        assert!(error.contains("--operator does not grant this permission"));
+        assert!(error.contains("Existing routes were left unchanged"));
+        assert!(error.contains("tailscale serve status --json"));
+        assert!(error.contains("loopback TCP"));
+      } else {
+        assert!(error.contains("denied access"));
+      }
+      fake.closed(1);
+      let state = fake.state.lock().expect("fixture state");
+      assert_eq!(state.config, ROOT_ROUTES.as_bytes(), "no live write");
+      assert_eq!(state.submitted.len(), 1, "permission failures never retry");
+      let mut attempted = state.submitted[0].clone();
+      attempted["Foreground"]
+        .as_object_mut()
+        .expect("foreground routes")
+        .remove("fixture-1");
+      assert_eq!(attempted, root_routes(), "no stripped-route submission");
+    }
+  }
+
+  #[test]
+  fn occupied_port_preserves_root_owned_bytes_without_writing() {
+    let fake = FakeApi::new(Writes::Accept);
+    let error = fake
+      .api
+      .open_route(&[route(7297)])
+      .err()
+      .expect("occupied root-owned route");
+    assert!(error.contains("already configured"));
+    fake.closed(1);
+    let state = fake.state.lock().expect("fixture state");
+    assert_eq!(state.config, ROOT_ROUTES.as_bytes());
+    assert!(
+      state.submitted.is_empty(),
+      "conflicts never submit a config"
+    );
+  }
+
+  #[test]
+  fn etag_retry_preserves_concurrent_root_owned_routes() {
+    let fake = FakeApi::new(Writes::ConflictOnce);
+    let session = fake.api.open_route(&[route(8443)]).expect("retried");
+    let mut expected = root_routes();
+    expected["Foreground"]["concurrent-owner"] = concurrent_route();
+    let mut published = fake.config();
+    published["Foreground"]
+      .as_object_mut()
+      .expect("foreground routes")
+      .remove("fixture-1")
+      .expect("published session");
+    assert_eq!(published, expected, "retry uses fresh config");
+    {
+      let state = fake.state.lock().expect("fixture state");
+      assert_eq!(state.submitted.len(), 2, "one conditional retry");
+      for submitted in &state.submitted {
+        assert_eq!(submitted["TCP"], expected["TCP"]);
+        assert_eq!(submitted["Web"], expected["Web"]);
+        assert_eq!(submitted["Services"], expected["Services"]);
         assert_eq!(
-            published,
-            root_routes(),
-            "all unrelated fields are unchanged"
+          submitted["Foreground"]["root-owner"],
+          expected["Foreground"]["root-owner"]
         );
-        drop(session);
-        fake.closed(1);
-        assert_eq!(fake.config(), root_routes(), "only this session is removed");
-        assert_eq!(fake.state.lock().expect("fixture state").submitted.len(), 1);
+      }
     }
+    drop(session);
+    fake.closed(1);
+    assert_eq!(fake.config(), expected, "cleanup retains concurrent owner");
+  }
 
-    #[test]
-    fn permission_failure_preserves_root_owned_bytes_without_retry() {
-        for status in [401, 403] {
-            let fake = FakeApi::new(Writes::Reject(status));
-            let error = fake
-                .api
-                .open_route(&[route(8443)])
-                .err()
-                .expect("permission failure");
-            if status == 401 {
-                assert!(error.contains("--operator does not grant this permission"));
-                assert!(error.contains("Existing routes were left unchanged"));
-                assert!(error.contains("tailscale serve status --json"));
-                assert!(error.contains("loopback TCP"));
-            } else {
-                assert!(error.contains("denied access"));
-            }
-            fake.closed(1);
-            let state = fake.state.lock().expect("fixture state");
-            assert_eq!(state.config, ROOT_ROUTES.as_bytes(), "no live write");
-            assert_eq!(state.submitted.len(), 1, "permission failures never retry");
-            let mut attempted = state.submitted[0].clone();
-            attempted["Foreground"]
-                .as_object_mut()
-                .expect("foreground routes")
-                .remove("fixture-1");
-            assert_eq!(attempted, root_routes(), "no stripped-route submission");
-        }
-    }
+  #[test]
+  fn concurrent_session_cleanup_preserves_other_sessions_and_root_routes() {
+    let fake = FakeApi::new(Writes::Accept);
+    let first = fake.api.open_route(&[route(8443)]).expect("first session");
+    let second = fake.api.open_route(&[route(8444)]).expect("second session");
+    let survivor = fake.api.open_route(&[route(8445)]).expect("third session");
+    let mut expected = fake.config();
+    let foreground = expected["Foreground"]
+      .as_object_mut()
+      .expect("foreground routes");
+    foreground.remove("fixture-1");
+    foreground.remove("fixture-2");
+    let barrier = Barrier::new(2);
+    thread::scope(|scope| {
+      scope.spawn(|| {
+        barrier.wait();
+        drop(first);
+      });
+      scope.spawn(|| {
+        barrier.wait();
+        drop(second);
+      });
+    });
+    fake.closed(2);
+    assert_eq!(fake.config(), expected, "other session remains published");
+    drop(survivor);
+    fake.closed(1);
+    assert_eq!(fake.config(), root_routes(), "root-owned routes survive");
+    assert_eq!(
+      fake.state.lock().expect("fixture state").submitted.len(),
+      3,
+      "cleanup never posts a stale config"
+    );
+  }
 
-    #[test]
-    fn occupied_port_preserves_root_owned_bytes_without_writing() {
-        let fake = FakeApi::new(Writes::Accept);
-        let error = fake
-            .api
-            .open_route(&[route(7297)])
-            .err()
-            .expect("occupied root-owned route");
-        assert!(error.contains("already configured"));
-        fake.closed(1);
-        let state = fake.state.lock().expect("fixture state");
-        assert_eq!(state.config, ROOT_ROUTES.as_bytes());
-        assert!(
-            state.submitted.is_empty(),
-            "conflicts never submit a config"
-        );
-    }
-
-    #[test]
-    fn etag_retry_preserves_concurrent_root_owned_routes() {
-        let fake = FakeApi::new(Writes::ConflictOnce);
-        let session = fake.api.open_route(&[route(8443)]).expect("retried");
-        let mut expected = root_routes();
-        expected["Foreground"]["concurrent-owner"] = concurrent_route();
-        let mut published = fake.config();
-        published["Foreground"]
-            .as_object_mut()
-            .expect("foreground routes")
-            .remove("fixture-1")
-            .expect("published session");
-        assert_eq!(published, expected, "retry uses fresh config");
-        {
-            let state = fake.state.lock().expect("fixture state");
-            assert_eq!(state.submitted.len(), 2, "one conditional retry");
-            for submitted in &state.submitted {
-                assert_eq!(submitted["TCP"], expected["TCP"]);
-                assert_eq!(submitted["Web"], expected["Web"]);
-                assert_eq!(submitted["Services"], expected["Services"]);
-                assert_eq!(
-                    submitted["Foreground"]["root-owner"],
-                    expected["Foreground"]["root-owner"]
-                );
-            }
-        }
-        drop(session);
-        fake.closed(1);
-        assert_eq!(fake.config(), expected, "cleanup retains concurrent owner");
-    }
-
-    #[test]
-    fn concurrent_session_cleanup_preserves_other_sessions_and_root_routes() {
-        let fake = FakeApi::new(Writes::Accept);
-        let first = fake.api.open_route(&[route(8443)]).expect("first session");
-        let second = fake.api.open_route(&[route(8444)]).expect("second session");
-        let survivor = fake.api.open_route(&[route(8445)]).expect("third session");
-        let mut expected = fake.config();
-        let foreground = expected["Foreground"]
-            .as_object_mut()
-            .expect("foreground routes");
-        foreground.remove("fixture-1");
-        foreground.remove("fixture-2");
-        let barrier = Barrier::new(2);
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                barrier.wait();
-                drop(first);
-            });
-            scope.spawn(|| {
-                barrier.wait();
-                drop(second);
-            });
-        });
-        fake.closed(2);
-        assert_eq!(fake.config(), expected, "other session remains published");
-        drop(survivor);
-        fake.closed(1);
-        assert_eq!(fake.config(), root_routes(), "root-owned routes survive");
-        assert_eq!(
-            fake.state.lock().expect("fixture state").submitted.len(),
-            3,
-            "cleanup never posts a stale config"
-        );
-    }
-
-    #[test]
-    fn recognizes_the_root_only_refusal() {
-        let refusal = Response {
-            status: 401,
-            etag: None,
-            body: b"must be root to serve a path or Unix socket".to_vec(),
-        };
-        assert!(is_root_only_refusal(&refusal));
-        let other = Response {
-            status: 401,
-            etag: None,
-            body: b"something else".to_vec(),
-        };
-        assert!(!is_root_only_refusal(&other));
-        let forbidden = Response {
-            status: 403,
-            etag: None,
-            body: b"must be root to serve a path or Unix socket".to_vec(),
-        };
-        assert!(!is_root_only_refusal(&forbidden));
-    }
+  #[test]
+  fn recognizes_the_root_only_refusal() {
+    let refusal = Response {
+      status: 401,
+      etag: None,
+      body: b"must be root to serve a path or Unix socket".to_vec(),
+    };
+    assert!(is_root_only_refusal(&refusal));
+    let other = Response {
+      status: 401,
+      etag: None,
+      body: b"something else".to_vec(),
+    };
+    assert!(!is_root_only_refusal(&other));
+    let forbidden = Response {
+      status: 403,
+      etag: None,
+      body: b"must be root to serve a path or Unix socket".to_vec(),
+    };
+    assert!(!is_root_only_refusal(&forbidden));
+  }
 }

@@ -24,53 +24,53 @@ const HEAD_CHUNK: usize = 2048;
 /// authorized HTTP request advances it, never WebSocket or backend traffic.
 #[derive(Default)]
 pub struct Activity {
-    last_request: Mutex<Option<Instant>>,
+  last_request: Mutex<Option<Instant>>,
 }
 
 impl Activity {
-    pub(crate) fn start(&self) {
-        *self
-            .last_request
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
-    }
+  pub(crate) fn start(&self) {
+    *self
+      .last_request
+      .lock()
+      .unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
+  }
 
-    fn record(&self) {
-        if let Some(last) = self
-            .last_request
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_mut()
-        {
-            *last = Instant::now();
-        }
+  fn record(&self) {
+    if let Some(last) = self
+      .last_request
+      .lock()
+      .unwrap_or_else(|error| error.into_inner())
+      .as_mut()
+    {
+      *last = Instant::now();
     }
+  }
 
-    pub(crate) fn remaining(&self, timeout: Duration) -> Option<Duration> {
-        if timeout.is_zero() {
-            return None;
-        }
-        let last = *self
-            .last_request
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        last.map(|last| timeout.saturating_sub(last.elapsed()))
+  pub(crate) fn remaining(&self, timeout: Duration) -> Option<Duration> {
+    if timeout.is_zero() {
+      return None;
     }
+    let last = *self
+      .last_request
+      .lock()
+      .unwrap_or_else(|error| error.into_inner());
+    last.map(|last| timeout.saturating_sub(last.elapsed()))
+  }
 }
 
 /// Read-only per-route settings.
 struct Shared {
-    backend: SocketAddr,
-    /// `host:port` of the target, sent as Host and matched in Location.
-    target_host: String,
-    authority: String,
-    activity: Arc<Activity>,
+  backend: SocketAddr,
+  /// `host:port` of the target, sent as Host and matched in Location.
+  target_host: String,
+  authority: String,
+  activity: Arc<Activity>,
 }
 
 /// Loopback listener in front of the dev server.
 pub struct Bridge {
-    listener: TcpListener,
-    shared: Shared,
+  listener: TcpListener,
+  shared: Shared,
 }
 
 /// Workers block in accept(2) on the shared listener: the kernel hands each
@@ -79,285 +79,289 @@ pub struct Bridge {
 /// no wakeups. A worker that takes the last idle slot starts a replacement
 /// first; after a burst, workers beyond MAX_IDLE_WORKERS exit.
 struct Pool {
-    listener: TcpListener,
-    shared: Shared,
-    /// Workers in, or about to enter, accept(2).
-    idle: AtomicUsize,
+  listener: TcpListener,
+  shared: Shared,
+  /// Workers in, or about to enter, accept(2).
+  idle: AtomicUsize,
 }
 
 impl Bridge {
-    /// Binds the loopback bridge listener and resolves the target once. The
-    /// bound port is returned so the caller can hand it to Tailscale Serve.
-    pub fn bind(
-        target: &TargetUrl,
-        authority: String,
-        activity: Arc<Activity>,
-    ) -> Result<(Self, u16), String> {
-        let target_host = format!("{}:{}", target.host, target.port);
-        let backend = target_host
-            .to_socket_addrs()
-            .map_err(|error| format!("resolve {target_host}: {error}"))?
-            .next()
-            .ok_or_else(|| format!("no address for {target_host}"))?;
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
-        let port = listener
-            .local_addr()
-            .map_err(|error| error.to_string())?
-            .port();
-        Ok((
-            Self {
-                listener,
-                shared: Shared {
-                    backend,
-                    target_host,
-                    authority,
-                    activity,
-                },
-            },
-            port,
-        ))
-    }
+  /// Binds the loopback bridge listener and resolves the target once. The
+  /// bound port is returned so the caller can hand it to Tailscale Serve.
+  pub fn bind(
+    target: &TargetUrl,
+    authority: String,
+    activity: Arc<Activity>,
+  ) -> Result<(Self, u16), String> {
+    let target_host = format!("{}:{}", target.host, target.port);
+    let backend = target_host
+      .to_socket_addrs()
+      .map_err(|error| format!("resolve {target_host}: {error}"))?
+      .next()
+      .ok_or_else(|| format!("no address for {target_host}"))?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let port = listener
+      .local_addr()
+      .map_err(|error| error.to_string())?
+      .port();
+    Ok((
+      Self {
+        listener,
+        shared: Shared {
+          backend,
+          target_host,
+          authority,
+          activity,
+        },
+      },
+      port,
+    ))
+  }
 
-    /// Starts serving on worker threads for the rest of the process.
-    pub fn start(self) -> Result<(), String> {
-        let pool = Arc::new(Pool {
-            listener: self.listener,
-            shared: self.shared,
-            idle: AtomicUsize::new(0),
-        });
-        spawn_worker(&pool).map_err(|error| format!("start bridge: {error}"))
-    }
+  /// Starts serving on worker threads for the rest of the process.
+  pub fn start(self) -> Result<(), String> {
+    let pool = Arc::new(Pool {
+      listener: self.listener,
+      shared: self.shared,
+      idle: AtomicUsize::new(0),
+    });
+    spawn_worker(&pool).map_err(|error| format!("start bridge: {error}"))
+  }
 }
 
 fn spawn_worker(pool: &Arc<Pool>) -> std::io::Result<()> {
-    pool.idle.fetch_add(1, Ordering::SeqCst);
-    let worker_pool = Arc::clone(pool);
-    let spawned = std::thread::Builder::new()
-        .stack_size(WORKER_STACK)
-        .spawn(move || worker(&worker_pool));
-    if spawned.is_err() {
-        pool.idle.fetch_sub(1, Ordering::SeqCst);
-    }
-    spawned.map(drop)
+  pool.idle.fetch_add(1, Ordering::SeqCst);
+  let worker_pool = Arc::clone(pool);
+  let spawned = std::thread::Builder::new()
+    .stack_size(WORKER_STACK)
+    .spawn(move || worker(&worker_pool));
+  if spawned.is_err() {
+    pool.idle.fetch_sub(1, Ordering::SeqCst);
+  }
+  spawned.map(drop)
 }
 
 fn worker(pool: &Arc<Pool>) {
-    loop {
-        let accepted = pool.listener.accept();
-        if pool.idle.fetch_sub(1, Ordering::SeqCst) == 1 {
-            // On failure this worker returns to accept(2) once done, so
-            // connections are only delayed, never stranded.
-            let _ = spawn_worker(pool);
-        }
-        match accepted {
-            Ok((stream, _address)) => handle_connection(stream, &pool.shared),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::ConnectionAborted | ErrorKind::Interrupted
-                ) => {}
-            Err(_) => std::thread::sleep(ACCEPT_ERROR_BACKOFF),
-        }
-        if pool.idle.fetch_add(1, Ordering::SeqCst) >= MAX_IDLE_WORKERS {
-            pool.idle.fetch_sub(1, Ordering::SeqCst);
-            return;
-        }
+  loop {
+    let accepted = pool.listener.accept();
+    if pool.idle.fetch_sub(1, Ordering::SeqCst) == 1 {
+      // On failure this worker returns to accept(2) once done, so
+      // connections are only delayed, never stranded.
+      let _ = spawn_worker(pool);
     }
+    match accepted {
+      Ok((stream, _address)) => handle_connection(stream, &pool.shared),
+      Err(error)
+        if matches!(
+          error.kind(),
+          ErrorKind::ConnectionAborted | ErrorKind::Interrupted
+        ) => {}
+      Err(_) => std::thread::sleep(ACCEPT_ERROR_BACKOFF),
+    }
+    if pool.idle.fetch_add(1, Ordering::SeqCst) >= MAX_IDLE_WORKERS {
+      pool.idle.fetch_sub(1, Ordering::SeqCst);
+      return;
+    }
+  }
 }
 
 /// A parsed request head. Headers stay in the received bytes and are
 /// iterated on demand: nothing is copied into per-header strings.
 struct RequestHead {
-    /// The head plus any body bytes that arrived with it.
-    bytes: Vec<u8>,
-    /// Index just past the blank line that ends the head.
-    body_start: usize,
-    upgrade: bool,
-    chunked: bool,
-    content_length: Option<u64>,
+  /// The head plus any body bytes that arrived with it.
+  bytes: Vec<u8>,
+  /// Index just past the blank line that ends the head.
+  body_start: usize,
+  upgrade: bool,
+  chunked: bool,
+  content_length: Option<u64>,
 }
 
 enum HeadError {
-    Closed,
-    TooLarge,
-    Invalid,
+  Closed,
+  TooLarge,
+  Invalid,
 }
 
 impl RequestHead {
-    fn parse(bytes: Vec<u8>, body_start: usize) -> Result<Self, HeadError> {
-        let mut head = Self {
-            bytes,
-            body_start,
-            upgrade: false,
-            chunked: false,
-            content_length: None,
-        };
-        let mut parts = head.request_line().split(|byte| *byte == b' ');
-        let method = parts.next().unwrap_or_default();
-        let _target = parts.next();
-        let version = parts.next().unwrap_or_default();
-        if method.is_empty() || !version.starts_with(b"HTTP/") {
-            return Err(HeadError::Invalid);
-        }
-        head.upgrade = head.header("Upgrade").is_some()
-            && head
-                .header("Connection")
-                .is_some_and(|value| has_token(value, b"upgrade"));
-        head.chunked = head
-            .header("Transfer-Encoding")
-            .is_some_and(|value| has_token(value, b"chunked"));
-        head.content_length = head.header("Content-Length").and_then(|value| {
-            std::str::from_utf8(value)
-                .ok()
-                .and_then(|text| text.parse().ok())
-        });
-        Ok(head)
+  fn parse(bytes: Vec<u8>, body_start: usize) -> Result<Self, HeadError> {
+    let mut head = Self {
+      bytes,
+      body_start,
+      upgrade: false,
+      chunked: false,
+      content_length: None,
+    };
+    let mut parts = head.request_line().split(|byte| *byte == b' ');
+    let method = parts.next().unwrap_or_default();
+    let _target = parts.next();
+    let version = parts.next().unwrap_or_default();
+    if method.is_empty() || !version.starts_with(b"HTTP/") {
+      return Err(HeadError::Invalid);
     }
+    head.upgrade = head.header("Upgrade").is_some()
+      && head
+        .header("Connection")
+        .is_some_and(|value| has_token(value, b"upgrade"));
+    head.chunked = head
+      .header("Transfer-Encoding")
+      .is_some_and(|value| has_token(value, b"chunked"));
+    head.content_length = head.header("Content-Length").and_then(|value| {
+      std::str::from_utf8(value)
+        .ok()
+        .and_then(|text| text.parse().ok())
+    });
+    Ok(head)
+  }
 
-    fn lines(&self) -> impl Iterator<Item = &[u8]> {
-        // body_start - 4 drops the final CRLF CRLF.
-        self.bytes[..self.body_start - 4]
-            .split(|byte| *byte == b'\n')
-            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-    }
+  fn lines(&self) -> impl Iterator<Item = &[u8]> {
+    // body_start - 4 drops the final CRLF CRLF.
+    self.bytes[..self.body_start - 4]
+      .split(|byte| *byte == b'\n')
+      .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+  }
 
-    fn request_line(&self) -> &[u8] {
-        self.lines().next().unwrap_or_default()
-    }
+  fn request_line(&self) -> &[u8] {
+    self.lines().next().unwrap_or_default()
+  }
 
-    fn method(&self) -> &[u8] {
-        self.request_line()
-            .split(|byte| *byte == b' ')
-            .next()
-            .unwrap_or_default()
-    }
+  fn method(&self) -> &[u8] {
+    self
+      .request_line()
+      .split(|byte| *byte == b' ')
+      .next()
+      .unwrap_or_default()
+  }
 
-    fn target(&self) -> &[u8] {
-        self.request_line()
-            .split(|byte| *byte == b' ')
-            .nth(1)
-            .unwrap_or(b"/")
-    }
+  fn target(&self) -> &[u8] {
+    self
+      .request_line()
+      .split(|byte| *byte == b' ')
+      .nth(1)
+      .unwrap_or(b"/")
+  }
 
-    /// (name, value) pairs with surrounding whitespace trimmed.
-    fn headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        self.lines().skip(1).filter_map(|line| {
-            let colon = line.iter().position(|byte| *byte == b':')?;
-            Some((line[..colon].trim_ascii(), line[colon + 1..].trim_ascii()))
-        })
-    }
+  /// (name, value) pairs with surrounding whitespace trimmed.
+  fn headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+    self.lines().skip(1).filter_map(|line| {
+      let colon = line.iter().position(|byte| *byte == b':')?;
+      Some((line[..colon].trim_ascii(), line[colon + 1..].trim_ascii()))
+    })
+  }
 
-    fn header(&self, name: &str) -> Option<&[u8]> {
-        self.headers()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name.as_bytes()))
-            .map(|(_, value)| value)
-    }
+  fn header(&self, name: &str) -> Option<&[u8]> {
+    self
+      .headers()
+      .find(|(key, _)| key.eq_ignore_ascii_case(name.as_bytes()))
+      .map(|(_, value)| value)
+  }
 
-    fn buffered_body(&self) -> &[u8] {
-        &self.bytes[self.body_start..]
-    }
+  fn buffered_body(&self) -> &[u8] {
+    &self.bytes[self.body_start..]
+  }
 }
 
 fn has_token(value: &[u8], token: &[u8]) -> bool {
-    value
-        .split(|byte| *byte == b',')
-        .any(|part| part.trim_ascii().eq_ignore_ascii_case(token))
+  value
+    .split(|byte| *byte == b',')
+    .any(|part| part.trim_ascii().eq_ignore_ascii_case(token))
 }
 
 fn handle_connection(mut stream: TcpStream, shared: &Shared) {
-    let _ = stream.set_read_timeout(Some(HEADER_READ_TIMEOUT));
-    let _ = stream.set_nodelay(true);
-    let head = match read_request_head(&mut stream) {
-        Ok(head) => head,
-        Err(HeadError::Closed) => return,
-        Err(HeadError::TooLarge) => {
-            let _ = write_simple_response(&mut stream, 431, "Bad Request");
-            return;
-        }
-        Err(HeadError::Invalid) => {
-            let _ = write_simple_response(&mut stream, 400, "Bad Request");
-            return;
-        }
-    };
-    if !host_matches(&head, &shared.authority) {
-        let _ = write_simple_response(&mut stream, 403, "Host is not this Porthmeus route");
-        return;
+  let _ = stream.set_read_timeout(Some(HEADER_READ_TIMEOUT));
+  let _ = stream.set_nodelay(true);
+  let head = match read_request_head(&mut stream) {
+    Ok(head) => head,
+    Err(HeadError::Closed) => return,
+    Err(HeadError::TooLarge) => {
+      let _ = write_simple_response(&mut stream, 431, "Bad Request");
+      return;
     }
-    if let Some(origin) = head.header("Origin") {
-        let allowed = std::str::from_utf8(origin)
-            .is_ok_and(|origin| origin_matches(origin, &shared.authority));
-        if !allowed {
-            let _ = write_simple_response(
-                &mut stream,
-                403,
-                "Origin does not match this Porthmeus route",
-            );
-            return;
-        }
+    Err(HeadError::Invalid) => {
+      let _ = write_simple_response(&mut stream, 400, "Bad Request");
+      return;
     }
-    shared.activity.record();
-    let backend = match TcpStream::connect_timeout(&shared.backend, BACKEND_CONNECT_TIMEOUT) {
-        Ok(backend) => backend,
-        Err(_) => {
-            let _ = write_simple_response(&mut stream, 502, "Development server is not ready");
-            return;
-        }
-    };
-    let _ = backend.set_nodelay(true);
-    if head.upgrade {
-        relay_upgrade(stream, backend, &head, shared);
-    } else {
-        relay_http(stream, backend, &head, shared);
+  };
+  if !host_matches(&head, &shared.authority) {
+    let _ = write_simple_response(&mut stream, 403, "Host is not this Porthmeus route");
+    return;
+  }
+  if let Some(origin) = head.header("Origin") {
+    let allowed =
+      std::str::from_utf8(origin).is_ok_and(|origin| origin_matches(origin, &shared.authority));
+    if !allowed {
+      let _ = write_simple_response(
+        &mut stream,
+        403,
+        "Origin does not match this Porthmeus route",
+      );
+      return;
     }
+  }
+  shared.activity.record();
+  let backend = match TcpStream::connect_timeout(&shared.backend, BACKEND_CONNECT_TIMEOUT) {
+    Ok(backend) => backend,
+    Err(_) => {
+      let _ = write_simple_response(&mut stream, 502, "Development server is not ready");
+      return;
+    }
+  };
+  let _ = backend.set_nodelay(true);
+  if head.upgrade {
+    relay_upgrade(stream, backend, &head, shared);
+  } else {
+    relay_http(stream, backend, &head, shared);
+  }
 }
 
 fn read_request_head(stream: &mut impl Read) -> Result<RequestHead, HeadError> {
-    let mut bytes = Vec::with_capacity(HEAD_CHUNK);
-    let mut chunk = [0u8; HEAD_CHUNK];
-    loop {
-        let searched = bytes.len().saturating_sub(3);
-        match stream.read(&mut chunk) {
-            Ok(0) if bytes.is_empty() => return Err(HeadError::Closed),
-            Ok(0) => return Err(HeadError::Invalid),
-            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return Err(HeadError::Invalid),
-        }
-        let body_start = find_header_end(&bytes[searched..]).map(|end| searched + end + 4);
-        if body_start.unwrap_or(bytes.len()) > MAX_HEADER_BYTES {
-            return Err(HeadError::TooLarge);
-        }
-        if let Some(body_start) = body_start {
-            return RequestHead::parse(bytes, body_start);
-        }
+  let mut bytes = Vec::with_capacity(HEAD_CHUNK);
+  let mut chunk = [0u8; HEAD_CHUNK];
+  loop {
+    let searched = bytes.len().saturating_sub(3);
+    match stream.read(&mut chunk) {
+      Ok(0) if bytes.is_empty() => return Err(HeadError::Closed),
+      Ok(0) => return Err(HeadError::Invalid),
+      Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+      Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+      Err(_) => return Err(HeadError::Invalid),
     }
+    let body_start = find_header_end(&bytes[searched..]).map(|end| searched + end + 4);
+    if body_start.unwrap_or(bytes.len()) > MAX_HEADER_BYTES {
+      return Err(HeadError::TooLarge);
+    }
+    if let Some(body_start) = body_start {
+      return RequestHead::parse(bytes, body_start);
+    }
+  }
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+  buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
 fn host_matches(head: &RequestHead, authority: &str) -> bool {
-    head.header("Host")
-        .is_some_and(|host| host.eq_ignore_ascii_case(authority.as_bytes()))
+  head
+    .header("Host")
+    .is_some_and(|host| host.eq_ignore_ascii_case(authority.as_bytes()))
 }
 
 /// A browser Origin has no path and must match this route's HTTPS authority.
 /// A shared hostname never makes another port the same origin.
 fn origin_matches(origin: &str, authority: &str) -> bool {
-    origin
-        .strip_prefix("https://")
-        .is_some_and(|origin_authority| origin_authority.eq_ignore_ascii_case(authority))
+  origin
+    .strip_prefix("https://")
+    .is_some_and(|origin_authority| origin_authority.eq_ignore_ascii_case(authority))
 }
 
 /// One direction of a WebSocket relay: bytes read from one socket and not
 /// yet written to the other.
 struct Pipe {
-    buffer: [u8; RELAY_BUFFER],
-    start: usize,
-    end: usize,
-    eof: bool,
-    done: bool,
+  buffer: [u8; RELAY_BUFFER],
+  start: usize,
+  end: usize,
+  eof: bool,
+  done: bool,
 }
 
 /// WebSocket pass-through: after the Host/Origin checks, the request goes to
@@ -365,564 +369,560 @@ struct Pipe {
 /// for foreign hosts), then one thread relays both directions with poll(2)
 /// until both sides close. Idle sockets cost no wakeups.
 fn relay_upgrade(client: TcpStream, backend: TcpStream, head: &RequestHead, shared: &Shared) {
-    let request = build_upgrade_request(head, shared);
-    if (&backend).write_all(&request).is_err()
-        || client.set_nonblocking(true).is_err()
-        || backend.set_nonblocking(true).is_err()
-    {
-        return;
+  let request = build_upgrade_request(head, shared);
+  if (&backend).write_all(&request).is_err()
+    || client.set_nonblocking(true).is_err()
+    || backend.set_nonblocking(true).is_err()
+  {
+    return;
+  }
+  drop(request);
+  let streams = [&client, &backend];
+  // Construct in place: array::map's debug-build temporaries exceed the
+  // worker's stack when its elements each contain an 8 KiB relay buffer.
+  let mut pipes = [const {
+    Pipe {
+      buffer: [0; RELAY_BUFFER],
+      start: 0,
+      end: 0,
+      eof: false,
+      done: false,
     }
-    drop(request);
-    let streams = [&client, &backend];
-    // Construct in place: array::map's debug-build temporaries exceed the
-    // worker's stack when its elements each contain an 8 KiB relay buffer.
-    let mut pipes = [const {
-        Pipe {
-            buffer: [0; RELAY_BUFFER],
-            start: 0,
-            end: 0,
-            eof: false,
-            done: false,
-        }
-    }; 2];
-    loop {
-        // Pipe `side` reads streams[side] and writes streams[1 - side].
-        let mut events = [0 as libc::c_short; 2];
-        for (side, pipe) in pipes.iter().enumerate() {
-            if pipe.done {
-                continue;
-            }
-            if pipe.start < pipe.end {
-                events[1 - side] |= libc::POLLOUT;
-            } else if !pipe.eof {
-                events[side] |= libc::POLLIN;
-            }
-        }
-        if events == [0, 0] {
-            return;
-        }
-        // A socket with nothing requested is left out, so a hang-up there
-        // cannot wake this loop repeatedly.
-        let mut fds = [0, 1].map(|side| libc::pollfd {
-            fd: if events[side] == 0 {
-                -1
-            } else {
-                streams[side].as_raw_fd()
-            },
-            events: events[side],
-            revents: 0,
-        });
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            return;
-        }
-        for (side, pipe) in pipes.iter_mut().enumerate() {
-            if pipe.done {
-                continue;
-            }
-            let (source, sink) = (streams[side], streams[1 - side]);
-            if pipe.start == pipe.end && !pipe.eof && fds[side].revents != 0 {
-                match (&*source).read(&mut pipe.buffer) {
-                    Ok(0) => pipe.eof = true,
-                    Ok(read) => {
-                        pipe.start = 0;
-                        pipe.end = read;
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            ErrorKind::WouldBlock | ErrorKind::Interrupted
-                        ) => {}
-                    Err(_) => pipe.eof = true,
-                }
-            }
-            while pipe.start < pipe.end {
-                match (&*sink).write(&pipe.buffer[pipe.start..pipe.end]) {
-                    Ok(0) => return,
-                    Ok(written) => pipe.start += written,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => return,
-                }
-            }
-            if pipe.eof && pipe.start == pipe.end {
-                let _ = sink.shutdown(std::net::Shutdown::Write);
-                pipe.done = true;
-            }
-        }
+  }; 2];
+  loop {
+    // Pipe `side` reads streams[side] and writes streams[1 - side].
+    let mut events = [0 as libc::c_short; 2];
+    for (side, pipe) in pipes.iter().enumerate() {
+      if pipe.done {
+        continue;
+      }
+      if pipe.start < pipe.end {
+        events[1 - side] |= libc::POLLOUT;
+      } else if !pipe.eof {
+        events[side] |= libc::POLLIN;
+      }
     }
+    if events == [0, 0] {
+      return;
+    }
+    // A socket with nothing requested is left out, so a hang-up there
+    // cannot wake this loop repeatedly.
+    let mut fds = [0, 1].map(|side| libc::pollfd {
+      fd: if events[side] == 0 {
+        -1
+      } else {
+        streams[side].as_raw_fd()
+      },
+      events: events[side],
+      revents: 0,
+    });
+    if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+      if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+        continue;
+      }
+      return;
+    }
+    for (side, pipe) in pipes.iter_mut().enumerate() {
+      if pipe.done {
+        continue;
+      }
+      let (source, sink) = (streams[side], streams[1 - side]);
+      if pipe.start == pipe.end && !pipe.eof && fds[side].revents != 0 {
+        match (&*source).read(&mut pipe.buffer) {
+          Ok(0) => pipe.eof = true,
+          Ok(read) => {
+            pipe.start = 0;
+            pipe.end = read;
+          }
+          Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+          Err(_) => pipe.eof = true,
+        }
+      }
+      while pipe.start < pipe.end {
+        match (&*sink).write(&pipe.buffer[pipe.start..pipe.end]) {
+          Ok(0) => return,
+          Ok(written) => pipe.start += written,
+          Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+          Err(error) if error.kind() == ErrorKind::Interrupted => {}
+          Err(_) => return,
+        }
+      }
+      if pipe.eof && pipe.start == pipe.end {
+        let _ = sink.shutdown(std::net::Shutdown::Write);
+        pipe.done = true;
+      }
+    }
+  }
 }
 
 /// Plain HTTP: rewrite to HTTP/1.0 (no keep-alive, no chunked ambiguity),
 /// forward with forwarded headers, relay the response until EOF.
 fn relay_http(mut client: TcpStream, mut backend: TcpStream, head: &RequestHead, shared: &Shared) {
-    if head.chunked && head.content_length.is_none() {
-        let _ = write_simple_response(&mut client, 411, "Length Required");
-        return;
-    }
-    let content_length = head.content_length.unwrap_or(0);
-    if content_length > MAX_REQUEST_BODY_BYTES {
-        let _ = write_simple_response(&mut client, 413, "Payload Too Large");
-        return;
-    }
-    let request = build_forwarded_request(head, content_length, shared);
-    if backend.write_all(&request).is_err() {
-        let _ = write_simple_response(&mut client, 502, "Development server is not ready");
-        return;
-    }
-    drop(request);
-    let buffered_body = head.buffered_body();
-    if !buffered_body.is_empty() && backend.write_all(buffered_body).is_err() {
-        return;
-    }
-    let relayed = buffered_body.len() as u64;
-    if content_length > relayed
-        && relay_exact(&mut client, &mut backend, content_length - relayed).is_err()
-    {
-        return;
-    }
-    // Relay the response head and body; rewrite absolute Location headers.
-    let mut response_head = Vec::with_capacity(HEAD_CHUNK);
-    let mut chunk = [0u8; HEAD_CHUNK];
-    let head_end = loop {
-        let searched = response_head.len().saturating_sub(3);
-        match backend.read(&mut chunk) {
-            Ok(0) => return,
-            Ok(read) => {
-                response_head.extend_from_slice(&chunk[..read]);
-                if let Some(end) = find_header_end(&response_head[searched..]) {
-                    break searched + end + 4;
-                }
-                if response_head.len() > MAX_HEADER_BYTES {
-                    return;
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return,
+  if head.chunked && head.content_length.is_none() {
+    let _ = write_simple_response(&mut client, 411, "Length Required");
+    return;
+  }
+  let content_length = head.content_length.unwrap_or(0);
+  if content_length > MAX_REQUEST_BODY_BYTES {
+    let _ = write_simple_response(&mut client, 413, "Payload Too Large");
+    return;
+  }
+  let request = build_forwarded_request(head, content_length, shared);
+  if backend.write_all(&request).is_err() {
+    let _ = write_simple_response(&mut client, 502, "Development server is not ready");
+    return;
+  }
+  drop(request);
+  let buffered_body = head.buffered_body();
+  if !buffered_body.is_empty() && backend.write_all(buffered_body).is_err() {
+    return;
+  }
+  let relayed = buffered_body.len() as u64;
+  if content_length > relayed
+    && relay_exact(&mut client, &mut backend, content_length - relayed).is_err()
+  {
+    return;
+  }
+  // Relay the response head and body; rewrite absolute Location headers.
+  let mut response_head = Vec::with_capacity(HEAD_CHUNK);
+  let mut chunk = [0u8; HEAD_CHUNK];
+  let head_end = loop {
+    let searched = response_head.len().saturating_sub(3);
+    match backend.read(&mut chunk) {
+      Ok(0) => return,
+      Ok(read) => {
+        response_head.extend_from_slice(&chunk[..read]);
+        if let Some(end) = find_header_end(&response_head[searched..]) {
+          break searched + end + 4;
         }
-    };
-    let rewritten = rewrite_response_head(&response_head[..head_end], shared);
-    if client.write_all(&rewritten).is_err() {
-        return;
+        if response_head.len() > MAX_HEADER_BYTES {
+          return;
+        }
+      }
+      Err(error) if error.kind() == ErrorKind::Interrupted => {}
+      Err(_) => return,
     }
-    if client.write_all(&response_head[head_end..]).is_err() {
-        return;
-    }
-    drop(rewritten);
-    drop(response_head);
-    let _ = std::io::copy(&mut backend, &mut client);
-    let _ = client.shutdown(std::net::Shutdown::Write);
+  };
+  let rewritten = rewrite_response_head(&response_head[..head_end], shared);
+  if client.write_all(&rewritten).is_err() {
+    return;
+  }
+  if client.write_all(&response_head[head_end..]).is_err() {
+    return;
+  }
+  drop(rewritten);
+  drop(response_head);
+  let _ = std::io::copy(&mut backend, &mut client);
+  let _ = client.shutdown(std::net::Shutdown::Write);
 }
 
 fn relay_exact(client: &mut TcpStream, backend: &mut TcpStream, length: u64) -> Result<(), ()> {
-    let mut remaining = length;
-    let mut buffer = [0u8; RELAY_BUFFER];
-    while remaining > 0 {
-        let want = usize::try_from(remaining).map_or(buffer.len(), |left| left.min(buffer.len()));
-        let read = match client.read(&mut buffer[..want]) {
-            Ok(0) | Err(_) => return Err(()),
-            Ok(read) => read,
-        };
-        backend.write_all(&buffer[..read]).map_err(|_| ())?;
-        remaining -= read as u64;
-    }
-    Ok(())
+  let mut remaining = length;
+  let mut buffer = [0u8; RELAY_BUFFER];
+  while remaining > 0 {
+    let want = usize::try_from(remaining).map_or(buffer.len(), |left| left.min(buffer.len()));
+    let read = match client.read(&mut buffer[..want]) {
+      Ok(0) | Err(_) => return Err(()),
+      Ok(read) => read,
+    };
+    backend.write_all(&buffer[..read]).map_err(|_| ())?;
+    remaining -= read as u64;
+  }
+  Ok(())
 }
 
 fn is_forwarded_header(name: &[u8]) -> bool {
-    [
-        b"x-forwarded-host".as_slice(),
-        b"x-forwarded-proto",
-        b"x-forwarded-for",
-        b"forwarded",
-        b"via",
-    ]
-    .iter()
-    .any(|known| name.eq_ignore_ascii_case(known))
+  [
+    b"x-forwarded-host".as_slice(),
+    b"x-forwarded-proto",
+    b"x-forwarded-for",
+    b"forwarded",
+    b"via",
+  ]
+  .iter()
+  .any(|known| name.eq_ignore_ascii_case(known))
 }
 
 /// Hop-by-hop headers plus the ones Porthmeus writes itself.
 fn is_replaced_header(name: &[u8]) -> bool {
-    const NAMES: [&[u8]; 9] = [
-        b"host",
-        b"connection",
-        b"keep-alive",
-        b"proxy-connection",
-        b"transfer-encoding",
-        b"upgrade",
-        b"te",
-        b"trailer",
-        b"content-length",
-    ];
-    is_forwarded_header(name) || NAMES.iter().any(|known| name.eq_ignore_ascii_case(known))
+  const NAMES: [&[u8]; 9] = [
+    b"host",
+    b"connection",
+    b"keep-alive",
+    b"proxy-connection",
+    b"transfer-encoding",
+    b"upgrade",
+    b"te",
+    b"trailer",
+    b"content-length",
+  ];
+  is_forwarded_header(name) || NAMES.iter().any(|known| name.eq_ignore_ascii_case(known))
 }
 
 fn build_forwarded_request(head: &RequestHead, content_length: u64, shared: &Shared) -> Vec<u8> {
-    let mut request = Vec::with_capacity(head.body_start + 192);
-    // The path is already validated by Tailscale Serve routing; forward verbatim.
-    request.extend_from_slice(head.method());
-    request.push(b' ');
-    request.extend_from_slice(head.target());
-    request.extend_from_slice(b" HTTP/1.0\r\n");
-    for (name, value) in head.headers() {
-        if is_replaced_header(name) {
-            continue;
-        }
-        request.extend_from_slice(name);
-        request.extend_from_slice(b": ");
-        request.extend_from_slice(value);
-        request.extend_from_slice(b"\r\n");
+  let mut request = Vec::with_capacity(head.body_start + 192);
+  // The path is already validated by Tailscale Serve routing; forward verbatim.
+  request.extend_from_slice(head.method());
+  request.push(b' ');
+  request.extend_from_slice(head.target());
+  request.extend_from_slice(b" HTTP/1.0\r\n");
+  for (name, value) in head.headers() {
+    if is_replaced_header(name) {
+      continue;
     }
-    // Writing into a Vec cannot fail.
-    let _ = write!(request, "Host: {}\r\n", shared.target_host);
-    if content_length > 0 {
-        let _ = write!(request, "Content-Length: {content_length}\r\n");
-    }
-    let _ = write!(
-        request,
-        "X-Forwarded-Proto: https\r\nX-Forwarded-Host: {}\r\nX-Forwarded-For: 127.0.0.1\r\nVia: 1.0 porthmeus\r\nConnection: close\r\n\r\n",
-        shared.authority
-    );
-    request
+    request.extend_from_slice(name);
+    request.extend_from_slice(b": ");
+    request.extend_from_slice(value);
+    request.extend_from_slice(b"\r\n");
+  }
+  // Writing into a Vec cannot fail.
+  let _ = write!(request, "Host: {}\r\n", shared.target_host);
+  if content_length > 0 {
+    let _ = write!(request, "Content-Length: {content_length}\r\n");
+  }
+  let _ = write!(
+    request,
+    "X-Forwarded-Proto: https\r\nX-Forwarded-Host: {}\r\n\
+     X-Forwarded-For: 127.0.0.1\r\nVia: 1.0 porthmeus\r\nConnection: close\r\n\r\n",
+    shared.authority
+  );
+  request
 }
 
 /// The upgrade request as received, except for the local Host, forwarded
 /// headers, and any bytes that arrived after the head. Connection and
 /// Upgrade stay: they carry the handshake.
 fn build_upgrade_request(head: &RequestHead, shared: &Shared) -> Vec<u8> {
-    let mut request = Vec::with_capacity(head.bytes.len() + 160);
-    request.extend_from_slice(head.request_line());
-    request.extend_from_slice(b"\r\n");
-    for (name, value) in head.headers() {
-        if name.eq_ignore_ascii_case(b"host") || is_forwarded_header(name) {
-            continue;
-        }
-        request.extend_from_slice(name);
-        request.extend_from_slice(b": ");
-        request.extend_from_slice(value);
-        request.extend_from_slice(b"\r\n");
+  let mut request = Vec::with_capacity(head.bytes.len() + 160);
+  request.extend_from_slice(head.request_line());
+  request.extend_from_slice(b"\r\n");
+  for (name, value) in head.headers() {
+    if name.eq_ignore_ascii_case(b"host") || is_forwarded_header(name) {
+      continue;
     }
-    // Writing into a Vec cannot fail.
-    let _ = write!(
-        request,
-        "Host: {}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {}\r\nX-Forwarded-For: 127.0.0.1\r\nVia: 1.0 porthmeus\r\n\r\n",
-        shared.target_host, shared.authority
-    );
-    request.extend_from_slice(head.buffered_body());
-    request
+    request.extend_from_slice(name);
+    request.extend_from_slice(b": ");
+    request.extend_from_slice(value);
+    request.extend_from_slice(b"\r\n");
+  }
+  // Writing into a Vec cannot fail.
+  let _ = write!(
+    request,
+    "Host: {}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {}\r\n\
+     X-Forwarded-For: 127.0.0.1\r\nVia: 1.0 porthmeus\r\n\r\n",
+    shared.target_host, shared.authority
+  );
+  request.extend_from_slice(head.buffered_body());
+  request
 }
 
 /// Rewrites an absolute Location pointing at the local target back to the
 /// public authority so browser redirects land on the HTTPS site.
 fn rewrite_response_head(head: &[u8], shared: &Shared) -> Vec<u8> {
-    let mut output = Vec::with_capacity(head.len() + 64);
-    let local_prefix = [b"http://".as_slice(), shared.target_host.as_bytes()];
-    for line in head.split(|byte| *byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.is_empty() {
-            output.extend_from_slice(b"\r\n");
-            break;
-        }
-        let rewritten = line
-            .split_at_checked(9)
-            .filter(|(name, _)| name.eq_ignore_ascii_case(b"location:"))
-            .and_then(|(_, value)| {
-                value
-                    .trim_ascii()
-                    .strip_prefix(local_prefix[0])?
-                    .strip_prefix(local_prefix[1])
-            });
-        match rewritten {
-            Some(path) => {
-                output.extend_from_slice(b"Location: https://");
-                output.extend_from_slice(shared.authority.as_bytes());
-                output.extend_from_slice(path);
-            }
-            None => output.extend_from_slice(line),
-        }
-        output.extend_from_slice(b"\r\n");
+  let mut output = Vec::with_capacity(head.len() + 64);
+  let local_prefix = [b"http://".as_slice(), shared.target_host.as_bytes()];
+  for line in head.split(|byte| *byte == b'\n') {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.is_empty() {
+      output.extend_from_slice(b"\r\n");
+      break;
     }
-    output
+    let rewritten = line
+      .split_at_checked(9)
+      .filter(|(name, _)| name.eq_ignore_ascii_case(b"location:"))
+      .and_then(|(_, value)| {
+        value
+          .trim_ascii()
+          .strip_prefix(local_prefix[0])?
+          .strip_prefix(local_prefix[1])
+      });
+    match rewritten {
+      Some(path) => {
+        output.extend_from_slice(b"Location: https://");
+        output.extend_from_slice(shared.authority.as_bytes());
+        output.extend_from_slice(path);
+      }
+      None => output.extend_from_slice(line),
+    }
+    output.extend_from_slice(b"\r\n");
+  }
+  output
 }
 
 fn write_simple_response(
-    stream: &mut TcpStream,
-    status: u16,
-    message: &str,
+  stream: &mut TcpStream,
+  status: u16,
+  message: &str,
 ) -> std::io::Result<()> {
-    let reason = match status {
-        400 => "Bad Request",
-        403 => "Forbidden",
-        411 => "Length Required",
-        413 => "Payload Too Large",
-        431 => "Request Header Fields Too Large",
-        502 => "Bad Gateway",
-        _ => "Error",
-    };
-    let mut response = Vec::with_capacity(160 + message.len());
-    write!(
-		response,
-		"HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}\n",
-		message.len() + 1
-	)?;
-    stream.write_all(&response)?;
-    stream.flush()
+  let reason = match status {
+    400 => "Bad Request",
+    403 => "Forbidden",
+    411 => "Length Required",
+    413 => "Payload Too Large",
+    431 => "Request Header Fields Too Large",
+    502 => "Bad Gateway",
+    _ => "Error",
+  };
+  let mut response = Vec::with_capacity(160 + message.len());
+  write!(
+    response,
+    "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\n\
+     Content-Length: {}\r\nConnection: close\r\n\r\n{message}\n",
+    message.len() + 1
+  )?;
+  stream.write_all(&response)?;
+  stream.flush()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+  use super::*;
 
-    const AUTHORITY: &str = "server.tail1234.ts.net:9119";
+  const AUTHORITY: &str = "server.tail1234.ts.net:9119";
 
-    fn head_from(lines: &[&str]) -> RequestHead {
-        let mut bytes = Vec::new();
-        for line in lines {
-            bytes.extend_from_slice(line.as_bytes());
-            bytes.extend_from_slice(b"\r\n");
-        }
-        bytes.extend_from_slice(b"\r\n");
-        let end = bytes.len();
-        match RequestHead::parse(bytes, end) {
-            Ok(head) => head,
-            Err(_) => panic!("valid request head"),
-        }
+  fn head_from(lines: &[&str]) -> RequestHead {
+    let mut bytes = Vec::new();
+    for line in lines {
+      bytes.extend_from_slice(line.as_bytes());
+      bytes.extend_from_slice(b"\r\n");
     }
-
-    fn get_with(headers: &[&str]) -> RequestHead {
-        let mut lines = vec!["GET / HTTP/1.1"];
-        lines.extend_from_slice(headers);
-        head_from(&lines)
+    bytes.extend_from_slice(b"\r\n");
+    let end = bytes.len();
+    match RequestHead::parse(bytes, end) {
+      Ok(head) => head,
+      Err(_) => panic!("valid request head"),
     }
+  }
 
-    fn shared() -> Shared {
-        Shared {
-            backend: "127.0.0.1:3000".parse().expect("address"),
-            target_host: "127.0.0.1:3000".to_string(),
-            authority: AUTHORITY.to_string(),
-            activity: Arc::new(Activity::default()),
-        }
+  fn get_with(headers: &[&str]) -> RequestHead {
+    let mut lines = vec!["GET / HTTP/1.1"];
+    lines.extend_from_slice(headers);
+    head_from(&lines)
+  }
+
+  fn shared() -> Shared {
+    Shared {
+      backend: "127.0.0.1:3000".parse().expect("address"),
+      target_host: "127.0.0.1:3000".to_string(),
+      authority: AUTHORITY.to_string(),
+      activity: Arc::new(Activity::default()),
     }
+  }
 
-    #[test]
-    fn host_must_match_authority_exactly() {
-        assert!(host_matches(
-            &get_with(&["Host: server.tail1234.ts.net:9119"]),
-            AUTHORITY
-        ));
-        assert!(host_matches(
-            &get_with(&["Host: SERVER.TAIL1234.TS.NET:9119"]),
-            AUTHORITY
-        ));
-        assert!(!host_matches(&get_with(&[]), AUTHORITY));
-        assert!(!host_matches(
-            &get_with(&["Host: evil.example.com:9119"]),
-            AUTHORITY
-        ));
-        assert!(!host_matches(
-            &get_with(&["Host: server.tail1234.ts.net"]),
-            AUTHORITY
-        ));
+  #[test]
+  fn host_must_match_authority_exactly() {
+    assert!(host_matches(
+      &get_with(&["Host: server.tail1234.ts.net:9119"]),
+      AUTHORITY
+    ));
+    assert!(host_matches(
+      &get_with(&["Host: SERVER.TAIL1234.TS.NET:9119"]),
+      AUTHORITY
+    ));
+    assert!(!host_matches(&get_with(&[]), AUTHORITY));
+    assert!(!host_matches(
+      &get_with(&["Host: evil.example.com:9119"]),
+      AUTHORITY
+    ));
+    assert!(!host_matches(
+      &get_with(&["Host: server.tail1234.ts.net"]),
+      AUTHORITY
+    ));
+  }
+
+  #[test]
+  fn origin_must_match_the_route_not_only_the_hostname() {
+    for origin in [
+      "https://server.tail1234.ts.net:9119",
+      "https://SERVER.TAIL1234.TS.NET:9119",
+    ] {
+      assert!(origin_matches(origin, AUTHORITY), "{origin}");
     }
-
-    #[test]
-    fn origin_must_match_the_route_not_only_the_hostname() {
-        for origin in [
-            "https://server.tail1234.ts.net:9119",
-            "https://SERVER.TAIL1234.TS.NET:9119",
-        ] {
-            assert!(origin_matches(origin, AUTHORITY), "{origin}");
-        }
-        for origin in [
-            "https://server.tail1234.ts.net",
-            "https://server.tail1234.ts.net:443",
-            "https://server.tail1234.ts.net:9120",
-            "https://server.tail1234.ts.net:9119/",
-            "https://server.tail1234.ts.net:9119?debug=1",
-            "https://server.tail1234.ts.net:9119#fragment",
-            "https://user@server.tail1234.ts.net:9119",
-            "http://server.tail1234.ts.net:9119",
-            "https://evil.example.com:9119",
-            "https://server.tail1234.ts.net:9119.evil.com",
-            "null",
-            "",
-        ] {
-            assert!(!origin_matches(origin, AUTHORITY), "{origin}");
-        }
+    for origin in [
+      "https://server.tail1234.ts.net",
+      "https://server.tail1234.ts.net:443",
+      "https://server.tail1234.ts.net:9120",
+      "https://server.tail1234.ts.net:9119/",
+      "https://server.tail1234.ts.net:9119?debug=1",
+      "https://server.tail1234.ts.net:9119#fragment",
+      "https://user@server.tail1234.ts.net:9119",
+      "http://server.tail1234.ts.net:9119",
+      "https://evil.example.com:9119",
+      "https://server.tail1234.ts.net:9119.evil.com",
+      "null",
+      "",
+    ] {
+      assert!(!origin_matches(origin, AUTHORITY), "{origin}");
     }
+  }
 
-    #[test]
-    fn fragmented_headers_preserve_fields_and_body_at_every_split() {
-        let request =
-            b"POST /api HTTP/1.1\r\nHost: server.tail1234.ts.net:9119\r\nContent-Length: 4\r\n\r\nbody";
-        for split in 0..=request.len() {
-            let mut stream = (&request[..split]).chain(&request[split..]);
-            let head = read_request_head(&mut stream)
-                .unwrap_or_else(|_| panic!("valid request split at {split}"));
-            assert_eq!(head.method(), b"POST");
-            assert_eq!(head.target(), b"/api");
-            assert_eq!(head.header("Host"), Some(AUTHORITY.as_bytes()));
-            assert_eq!(head.content_length, Some(4));
-            let mut body = head.buffered_body().to_vec();
-            stream
-                .read_to_end(&mut body)
-                .expect("remaining request body");
-            assert_eq!(body, b"body", "request split at {split}");
-        }
+  #[test]
+  fn fragmented_headers_preserve_fields_and_body_at_every_split() {
+    let request =
+      b"POST /api HTTP/1.1\r\nHost: server.tail1234.ts.net:9119\r\nContent-Length: 4\r\n\r\nbody";
+    for split in 0..=request.len() {
+      let mut stream = (&request[..split]).chain(&request[split..]);
+      let head =
+        read_request_head(&mut stream).unwrap_or_else(|_| panic!("valid request split at {split}"));
+      assert_eq!(head.method(), b"POST");
+      assert_eq!(head.target(), b"/api");
+      assert_eq!(head.header("Host"), Some(AUTHORITY.as_bytes()));
+      assert_eq!(head.content_length, Some(4));
+      let mut body = head.buffered_body().to_vec();
+      stream
+        .read_to_end(&mut body)
+        .expect("remaining request body");
+      assert_eq!(body, b"body", "request split at {split}");
     }
+  }
 
-    #[test]
-    fn header_limit_applies_to_the_delimiter_not_buffered_body() {
-        for size in [MAX_HEADER_BYTES, MAX_HEADER_BYTES + 1] {
-            let mut request = b"POST /api HTTP/1.1\r\nContent-Length: 4\r\nX-Padding: ".to_vec();
-            request.resize(size - 4, b'a');
-            request.extend_from_slice(b"\r\n\r\nbody");
-            let mut stream = request.as_slice();
-            let result = read_request_head(&mut stream);
-            if size > MAX_HEADER_BYTES {
-                assert!(matches!(result, Err(HeadError::TooLarge)));
-            } else {
-                let head = result.unwrap_or_else(|_| panic!("header at the size limit"));
-                assert_eq!(head.body_start, size);
-                let mut body = head.buffered_body().to_vec();
-                stream
-                    .read_to_end(&mut body)
-                    .expect("remaining request body");
-                assert_eq!(body, b"body");
-            }
-        }
+  #[test]
+  fn header_limit_applies_to_the_delimiter_not_buffered_body() {
+    for size in [MAX_HEADER_BYTES, MAX_HEADER_BYTES + 1] {
+      let mut request = b"POST /api HTTP/1.1\r\nContent-Length: 4\r\nX-Padding: ".to_vec();
+      request.resize(size - 4, b'a');
+      request.extend_from_slice(b"\r\n\r\nbody");
+      let mut stream = request.as_slice();
+      let result = read_request_head(&mut stream);
+      if size > MAX_HEADER_BYTES {
+        assert!(matches!(result, Err(HeadError::TooLarge)));
+      } else {
+        let head = result.unwrap_or_else(|_| panic!("header at the size limit"));
+        assert_eq!(head.body_start, size);
+        let mut body = head.buffered_body().to_vec();
+        stream
+          .read_to_end(&mut body)
+          .expect("remaining request body");
+        assert_eq!(body, b"body");
+      }
     }
+  }
 
-    #[test]
-    fn location_rewrite_targets_public_authority() {
-        let shared = shared();
-        let response =
-            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:3000/login\r\n\r\n".to_vec();
-        let rewritten = String::from_utf8(rewrite_response_head(&response, &shared)).expect("utf8");
-        assert!(rewritten.contains("Location: https://server.tail1234.ts.net:9119/login"));
-        assert!(rewritten.ends_with("\r\n\r\n"));
-        let keep = b"HTTP/1.1 302 Found\r\nLocation: http://example.com/x\r\n\r\n".to_vec();
-        assert!(String::from_utf8(rewrite_response_head(&keep, &shared))
-            .expect("utf8")
-            .contains("http://example.com/x"));
-    }
+  #[test]
+  fn location_rewrite_targets_public_authority() {
+    let shared = shared();
+    let response = b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:3000/login\r\n\r\n".to_vec();
+    let rewritten = String::from_utf8(rewrite_response_head(&response, &shared)).expect("utf8");
+    assert!(rewritten.contains("Location: https://server.tail1234.ts.net:9119/login"));
+    assert!(rewritten.ends_with("\r\n\r\n"));
+    let keep = b"HTTP/1.1 302 Found\r\nLocation: http://example.com/x\r\n\r\n".to_vec();
+    assert!(String::from_utf8(rewrite_response_head(&keep, &shared))
+      .expect("utf8")
+      .contains("http://example.com/x"));
+  }
 
-    #[test]
-    fn forwarded_request_strips_hop_by_hop_headers() {
-        let head = head_from(&[
-            "POST /api HTTP/1.1",
-            "Host: server.tail1234.ts.net:9119",
-            "Connection: keep-alive",
-            "Upgrade: websocket",
-            "Content-Length: 5",
-            "X-Custom: yes",
-        ]);
-        let request =
-            String::from_utf8(build_forwarded_request(&head, 5, &shared())).expect("utf8");
-        assert!(request.starts_with("POST /api HTTP/1.0\r\n"));
-        assert!(request.contains("Host: 127.0.0.1:3000\r\n"));
-        assert!(request.contains("X-Custom: yes\r\n"));
-        assert_eq!(request.matches("Content-Length: 5\r\n").count(), 1);
-        assert!(request.contains("X-Forwarded-Proto: https\r\n"));
-        assert!(!request.contains("keep-alive"));
-        assert!(!request.contains("Upgrade"));
-        assert!(request.ends_with("Connection: close\r\n\r\n"));
-    }
+  #[test]
+  fn forwarded_request_strips_hop_by_hop_headers() {
+    let head = head_from(&[
+      "POST /api HTTP/1.1",
+      "Host: server.tail1234.ts.net:9119",
+      "Connection: keep-alive",
+      "Upgrade: websocket",
+      "Content-Length: 5",
+      "X-Custom: yes",
+    ]);
+    let request = String::from_utf8(build_forwarded_request(&head, 5, &shared())).expect("utf8");
+    assert!(request.starts_with("POST /api HTTP/1.0\r\n"));
+    assert!(request.contains("Host: 127.0.0.1:3000\r\n"));
+    assert!(request.contains("X-Custom: yes\r\n"));
+    assert_eq!(request.matches("Content-Length: 5\r\n").count(), 1);
+    assert!(request.contains("X-Forwarded-Proto: https\r\n"));
+    assert!(!request.contains("keep-alive"));
+    assert!(!request.contains("Upgrade"));
+    assert!(request.ends_with("Connection: close\r\n\r\n"));
+  }
 
-    #[test]
-    fn idle_clock_expires_resets_and_can_be_disabled() {
-        let activity = Activity::default();
-        assert_eq!(activity.remaining(Duration::from_secs(1)), None);
-        activity.record();
-        assert_eq!(activity.remaining(Duration::from_secs(1)), None);
-        activity.start();
-        assert!(activity.remaining(Duration::from_secs(1)).is_some());
-        *activity.last_request.lock().expect("clock") =
-            Some(Instant::now() - Duration::from_secs(10));
+  #[test]
+  fn idle_clock_expires_resets_and_can_be_disabled() {
+    let activity = Activity::default();
+    assert_eq!(activity.remaining(Duration::from_secs(1)), None);
+    activity.record();
+    assert_eq!(activity.remaining(Duration::from_secs(1)), None);
+    activity.start();
+    assert!(activity.remaining(Duration::from_secs(1)).is_some());
+    *activity.last_request.lock().expect("clock") = Some(Instant::now() - Duration::from_secs(10));
+    assert_eq!(
+      activity.remaining(Duration::from_secs(1)),
+      Some(Duration::ZERO)
+    );
+    assert_eq!(activity.remaining(Duration::ZERO), None);
+    activity.record();
+    assert!(activity
+      .remaining(Duration::from_secs(1))
+      .is_some_and(|remaining| !remaining.is_zero()));
+  }
+
+  #[test]
+  fn forwarded_headers_have_one_authoritative_value_for_http_and_upgrade() {
+    let head = get_with(&[
+      "Host: server.tail1234.ts.net:9119",
+      "Origin: https://server.tail1234.ts.net:9119",
+      "Connection: Upgrade",
+      "Upgrade: websocket",
+      "X-Forwarded-Host: evil.example",
+      "x-forwarded-host: another.example",
+      "X-Forwarded-Proto: http",
+      "X-Forwarded-For: 192.0.2.1",
+      "Forwarded: host=evil.example;proto=http",
+      "Via: injected",
+    ]);
+    for request in [
+      build_forwarded_request(&head, 0, &shared()),
+      build_upgrade_request(&head, &shared()),
+    ] {
+      let request = String::from_utf8(request).expect("HTTP headers");
+      let lower = request.to_ascii_lowercase();
+      for name in [
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-for",
+        "via",
+      ] {
         assert_eq!(
-            activity.remaining(Duration::from_secs(1)),
-            Some(Duration::ZERO)
+          lower
+            .lines()
+            .filter(|line| line.starts_with(&format!("{name}:")))
+            .count(),
+          1,
+          "{name}"
         );
-        assert_eq!(activity.remaining(Duration::ZERO), None);
-        activity.record();
-        assert!(activity
-            .remaining(Duration::from_secs(1))
-            .is_some_and(|remaining| !remaining.is_zero()));
+      }
+      assert!(request.contains("X-Forwarded-Host: server.tail1234.ts.net:9119\r\n"));
+      assert!(request.contains("X-Forwarded-Proto: https\r\n"));
+      assert!(request.contains("X-Forwarded-For: 127.0.0.1\r\n"));
+      assert!(request.contains("Via: 1.0 porthmeus\r\n"));
+      assert!(request.contains("Origin: https://server.tail1234.ts.net:9119\r\n"));
+      assert!(!request.contains("evil.example"));
+      assert!(!lower.lines().any(|line| line.starts_with("forwarded:")));
     }
+  }
 
-    #[test]
-    fn forwarded_headers_have_one_authoritative_value_for_http_and_upgrade() {
-        let head = get_with(&[
-            "Host: server.tail1234.ts.net:9119",
-            "Origin: https://server.tail1234.ts.net:9119",
-            "Connection: Upgrade",
-            "Upgrade: websocket",
-            "X-Forwarded-Host: evil.example",
-            "x-forwarded-host: another.example",
-            "X-Forwarded-Proto: http",
-            "X-Forwarded-For: 192.0.2.1",
-            "Forwarded: host=evil.example;proto=http",
-            "Via: injected",
-        ]);
-        for request in [
-            build_forwarded_request(&head, 0, &shared()),
-            build_upgrade_request(&head, &shared()),
-        ] {
-            let request = String::from_utf8(request).expect("HTTP headers");
-            let lower = request.to_ascii_lowercase();
-            for name in [
-                "x-forwarded-host",
-                "x-forwarded-proto",
-                "x-forwarded-for",
-                "via",
-            ] {
-                assert_eq!(
-                    lower
-                        .lines()
-                        .filter(|line| line.starts_with(&format!("{name}:")))
-                        .count(),
-                    1,
-                    "{name}"
-                );
-            }
-            assert!(request.contains("X-Forwarded-Host: server.tail1234.ts.net:9119\r\n"));
-            assert!(request.contains("X-Forwarded-Proto: https\r\n"));
-            assert!(request.contains("X-Forwarded-For: 127.0.0.1\r\n"));
-            assert!(request.contains("Via: 1.0 porthmeus\r\n"));
-            assert!(request.contains("Origin: https://server.tail1234.ts.net:9119\r\n"));
-            assert!(!request.contains("evil.example"));
-            assert!(!lower.lines().any(|line| line.starts_with("forwarded:")));
-        }
+  #[test]
+  fn rejected_requests_do_not_reset_the_idle_clock() {
+    for headers in [
+      "Host: evil.example\r\n",
+      "Host: server.tail1234.ts.net:9119\r\nOrigin: https://evil.example\r\n",
+      "Host: server.tail1234.ts.net:9119\r\nOrigin: https://server.tail1234.ts.net\r\n",
+      "Host: server.tail1234.ts.net:9119\r\nOrigin: https://server.tail1234.ts.net:443\r\n",
+      "Host: server.tail1234.ts.net:9119\r\nOrigin: https://server.tail1234.ts.net:9119/path\r\n",
+    ] {
+      let shared = shared();
+      let before = Instant::now() - Duration::from_secs(10);
+      *shared.activity.last_request.lock().expect("clock") = Some(before);
+      let activity = Arc::clone(&shared.activity);
+      let listener = TcpListener::bind("127.0.0.1:0").expect("isolated listener");
+      let mut client =
+        TcpStream::connect(listener.local_addr().expect("address")).expect("connection");
+      let worker = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        handle_connection(stream, &shared);
+      });
+      write!(client, "GET / HTTP/1.1\r\n{headers}\r\n").expect("request");
+      let mut response = String::new();
+      client.read_to_string(&mut response).expect("response");
+      worker.join().expect("request worker");
+      assert!(response.contains("403"));
+      assert_eq!(*activity.last_request.lock().expect("clock"), Some(before));
     }
-
-    #[test]
-    fn rejected_requests_do_not_reset_the_idle_clock() {
-        for headers in [
-            "Host: evil.example\r\n",
-            "Host: server.tail1234.ts.net:9119\r\nOrigin: https://evil.example\r\n",
-            "Host: server.tail1234.ts.net:9119\r\nOrigin: https://server.tail1234.ts.net\r\n",
-            "Host: server.tail1234.ts.net:9119\r\nOrigin: https://server.tail1234.ts.net:443\r\n",
-            "Host: server.tail1234.ts.net:9119\r\nOrigin: https://server.tail1234.ts.net:9119/path\r\n",
-        ] {
-            let shared = shared();
-            let before = Instant::now() - Duration::from_secs(10);
-            *shared.activity.last_request.lock().expect("clock") = Some(before);
-            let activity = Arc::clone(&shared.activity);
-            let listener = TcpListener::bind("127.0.0.1:0").expect("isolated listener");
-            let mut client =
-                TcpStream::connect(listener.local_addr().expect("address")).expect("connection");
-            let worker = std::thread::spawn(move || {
-                let (stream, _) = listener.accept().expect("accept");
-                handle_connection(stream, &shared);
-            });
-            write!(client, "GET / HTTP/1.1\r\n{headers}\r\n").expect("request");
-            let mut response = String::new();
-            client.read_to_string(&mut response).expect("response");
-            worker.join().expect("request worker");
-            assert!(response.contains("403"));
-            assert_eq!(*activity.last_request.lock().expect("clock"), Some(before));
-        }
-    }
+  }
 }
