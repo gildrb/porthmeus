@@ -43,7 +43,7 @@ Each row shows its Porthmeus URL, working directory, and command. `x` stops the 
 ## Security
 
 - Everything binds to 127.0.0.1. Only Tailscale exposes HTTPS: Serve, never Funnel, under your tailnet access rules.
-- Host and Origin must match the route, or the request gets 403.
+- Host must match the route authority. When present, Origin must match its exact HTTPS authority, including the port; a shared node hostname is not the same origin. Rejected requests get 403 and do not extend idle expiry.
 - Each invocation owns only its own Serve route; exit removes exactly it. `tailscale serve reset` is never run.
 - Certificate names are public in Certificate Transparency logs; the site is not.
 

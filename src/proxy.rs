@@ -290,7 +290,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
             let _ = write_simple_response(
                 &mut stream,
                 403,
-                "Origin does not match this Tailscale node",
+                "Origin does not match this Porthmeus route",
             );
             return;
         }
@@ -341,34 +341,12 @@ fn host_matches(head: &RequestHead, authority: &str) -> bool {
         .is_some_and(|host| host.eq_ignore_ascii_case(authority.as_bytes()))
 }
 
-/// Only the node's own HTTPS origin passes: scheme must be https and the
-/// authority must be this route, or the bare MagicDNS hostname (the
-/// certificate also answers it without a port).
+/// A browser Origin has no path and must match this route's HTTPS authority.
+/// A shared hostname never makes another port the same origin.
 fn origin_matches(origin: &str, authority: &str) -> bool {
-    let Some(rest) = origin.strip_prefix("https://") else {
-        return false;
-    };
-    let authoritative = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches('.');
-    if authoritative.eq_ignore_ascii_case(authority) {
-        return true;
-    }
-    // Bare hostname without a port is the same origin space.
-    let Some((origin_host, origin_port)) = authoritative.rsplit_once(':') else {
-        let expected_host = authority
-            .rsplit_once(':')
-            .map(|(host, _)| host)
-            .unwrap_or(authority);
-        return !authoritative.is_empty() && authoritative.eq_ignore_ascii_case(expected_host);
-    };
-    // Any port other than this route's is a different origin.
-    let Some((expected_host, expected_port)) = authority.rsplit_once(':') else {
-        return false;
-    };
-    origin_port == expected_port && origin_host.eq_ignore_ascii_case(expected_host)
+    origin
+        .strip_prefix("https://")
+        .is_some_and(|origin_authority| origin_authority.eq_ignore_ascii_case(authority))
 }
 
 /// One direction of a WebSocket relay: bytes read from one socket and not
@@ -749,27 +727,29 @@ mod tests {
     }
 
     #[test]
-    fn origin_must_be_own_https_site() {
-        assert!(origin_matches(
+    fn origin_must_match_the_route_not_only_the_hostname() {
+        for origin in [
             "https://server.tail1234.ts.net:9119",
-            AUTHORITY
-        ));
-        assert!(origin_matches(
+            "https://SERVER.TAIL1234.TS.NET:9119",
+        ] {
+            assert!(origin_matches(origin, AUTHORITY), "{origin}");
+        }
+        for origin in [
+            "https://server.tail1234.ts.net",
+            "https://server.tail1234.ts.net:443",
+            "https://server.tail1234.ts.net:9120",
             "https://server.tail1234.ts.net:9119/",
-            AUTHORITY
-        ));
-        assert!(origin_matches("https://server.tail1234.ts.net", AUTHORITY));
-        assert!(!origin_matches(
+            "https://server.tail1234.ts.net:9119?debug=1",
+            "https://server.tail1234.ts.net:9119#fragment",
+            "https://user@server.tail1234.ts.net:9119",
             "http://server.tail1234.ts.net:9119",
-            AUTHORITY
-        ));
-        assert!(!origin_matches("https://evil.example.com:9119", AUTHORITY));
-        assert!(!origin_matches(
+            "https://evil.example.com:9119",
             "https://server.tail1234.ts.net:9119.evil.com",
-            AUTHORITY
-        ));
-        assert!(!origin_matches("null", AUTHORITY));
-        assert!(!origin_matches("", AUTHORITY));
+            "null",
+            "",
+        ] {
+            assert!(!origin_matches(origin, AUTHORITY), "{origin}");
+        }
     }
 
     #[test]
@@ -879,6 +859,9 @@ mod tests {
         for headers in [
             "Host: evil.example\r\n",
             "Host: server.tail1234.ts.net:9119\r\nOrigin: https://evil.example\r\n",
+            "Host: server.tail1234.ts.net:9119\r\nOrigin: https://server.tail1234.ts.net\r\n",
+            "Host: server.tail1234.ts.net:9119\r\nOrigin: https://server.tail1234.ts.net:443\r\n",
+            "Host: server.tail1234.ts.net:9119\r\nOrigin: https://server.tail1234.ts.net:9119/path\r\n",
         ] {
             let shared = shared();
             let before = Instant::now() - Duration::from_secs(10);
