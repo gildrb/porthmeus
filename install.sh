@@ -119,6 +119,13 @@ fi
   expected ${expected}
   actual   ${actual}"
 
+# Archive modes carry set-ID intent even where unprivileged extraction strips those bits.
+tar -tvzf "${work}/${tarball}" > "${work}/members" || die "extract failed"
+if awk 'substr($1, 4, 1) ~ /[sS]/ || substr($1, 7, 1) ~ /[sS]/ { found = 1 }
+  END { exit(found ? 0 : 1) }' "${work}/members"; then
+  die "the archive must not contain set-ID members"
+fi
+
 mkdir "${work}/stage"
 tar -xzf "${work}/${tarball}" -C "${work}/stage" || die "extract failed"
 [ -f "${work}/stage/porthmeus" ] || die "the archive has no porthmeus binary"
