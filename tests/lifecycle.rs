@@ -392,17 +392,22 @@ fn read_pid(path: &Path) -> u32 {
     .expect("pid number")
 }
 
+#[cfg(target_os = "linux")]
 fn running(pid: u32) -> bool {
-  if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+  if !porthmeus::signal::signal_pid(pid, 0) {
     return false;
   }
-  #[cfg(target_os = "linux")]
   if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
     return stat
       .rsplit_once(')')
       .is_some_and(|(_, fields)| !fields.trim_start().starts_with('Z'));
   }
   true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn running(pid: u32) -> bool {
+  porthmeus::signal::signal_pid(pid, 0)
 }
 
 fn wait_until(mut condition: impl FnMut() -> bool) {
