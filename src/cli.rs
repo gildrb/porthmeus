@@ -293,8 +293,8 @@ fn parse_target(value: &str) -> Result<TargetUrl, String> {
   Ok(TargetUrl { host, port })
 }
 
-fn is_loopback_host(host: &str) -> bool {
-  if host == "localhost" {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+  if host.eq_ignore_ascii_case("localhost") {
     return true;
   }
   let inner = host

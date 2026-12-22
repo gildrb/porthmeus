@@ -111,28 +111,25 @@ pub fn find_cli(explicit: Option<&str>) -> Result<PathBuf, String> {
     ));
   }
   for candidate in candidates {
-    if let Ok(metadata) = std::fs::metadata(&candidate) {
-      if metadata.is_file() && is_executable(&metadata) {
-        return Ok(candidate);
-      }
+    if is_executable_file(&candidate) {
+      return Ok(candidate);
     }
   }
   if let Ok(path) = std::env::var("PATH") {
     for directory in std::env::split_paths(&path) {
       let candidate = directory.join("tailscale");
-      if let Ok(metadata) = std::fs::metadata(&candidate) {
-        if metadata.is_file() && is_executable(&metadata) {
-          return Ok(candidate);
-        }
+      if is_executable_file(&candidate) {
+        return Ok(candidate);
       }
     }
   }
   Err("Tailscale CLI not found; install Tailscale or set TAILSCALE_CLI".to_string())
 }
 
-fn is_executable(metadata: &std::fs::Metadata) -> bool {
+fn is_executable_file(path: &Path) -> bool {
   use std::os::unix::fs::PermissionsExt;
-  metadata.permissions().mode() & 0o111 != 0
+  std::fs::metadata(path)
+    .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 pub fn load_node(cli: &Path) -> Result<TailnetNode, String> {
@@ -344,16 +341,7 @@ fn loopback_proxy_port(proxy: &str) -> Option<u16> {
   let Some((host, port)) = authority.rsplit_once(':') else {
     return authority.parse().ok();
   };
-  let host = host
-    .strip_prefix('[')
-    .and_then(|inner| inner.strip_suffix(']'))
-    .unwrap_or(host);
-  let loopback = host.eq_ignore_ascii_case("localhost")
-    || host
-      .parse::<std::net::IpAddr>()
-      .map(|ip| ip.is_loopback())
-      .unwrap_or(false);
-  if loopback {
+  if crate::cli::is_loopback_host(host) {
     port.parse().ok()
   } else {
     None
