@@ -3,7 +3,7 @@
 #
 # Usage:
 #   curl -fsSL https://porthmeus.com/install | sh
-#   curl -fsSL https://porthmeus.com/install | sh -s -- 0.6.0
+#   curl -fsSL https://porthmeus.com/install | sh -s -- 0.6.1
 #   sh install.sh [version]
 #
 # https://porthmeus.com/install redirects to the copy of this script that each
@@ -28,7 +28,7 @@ Usage: install.sh [version]
 Install Porthmeus from the ${REPO} GitHub releases.
 No root. macOS and Linux, x64 and arm64.
 
-  version   pin one release (0.6.0, v0.6.0 or porthmeus-v0.6.0; 0.4.0 or
+  version   pin one release (0.6.1, v0.6.1 or porthmeus-v0.6.1; 0.4.0 or
             newer); default: the newest release
 
 Environment:

@@ -13,10 +13,10 @@ curl -fsSL https://porthmeus.com/install | sh
   0.4.3 and 0.5.0 use the publisher-free format; other releases require both binaries. Downloads
   are checked against the release's `SHA256SUMS`; all required binaries must pass validation
   before replacements. Rerunning updates. Pin with
-  `curl -fsSL https://porthmeus.com/install | sh -s -- 0.6.0`.
+  `curl -fsSL https://porthmeus.com/install | sh -s -- 0.6.1`.
 - Native Rust binaries; no language runtime. Tailscale is required separately. Installing the
   publisher does not grant it root access.
-- Nix: `nix profile install github:gildrb/porthmeus/porthmeus-v0.6.0`. Declarative configurations can pin that flake input and import its `nixosModules.default`, `darwinModules.default`, or `homeManagerModules.default`; `overlays.default` is also exported.
+- Nix: `nix profile install github:gildrb/porthmeus/porthmeus-v0.6.1`. Declarative configurations can pin that flake input and import its `nixosModules.default`, `darwinModules.default`, or `homeManagerModules.default`; `overlays.default` is also exported.
 - Source: `cargo install --path .` (Rust 1.80+) or `nix build`.
 
 ## Run a server
