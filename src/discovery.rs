@@ -273,23 +273,21 @@ fn parse_address(address: &str) -> std::net::SocketAddr {
 /// brackets, so the target URL and the `host:port` the bridge dials stay
 /// valid without a second formatting rule.
 fn split_host_port(address: &str) -> Result<(String, u32), String> {
-  if let Some(inner) = address.strip_prefix('[') {
-    let Some(close) = inner.find(']') else {
-      return Err(format!("invalid listener address {address:?}"));
-    };
-    let port = inner[close + 1..]
+  let (host, port_text) = if let Some(inner) = address.strip_prefix('[') {
+    let close = inner
+      .find(']')
+      .ok_or_else(|| format!("invalid listener address {address:?}"))?;
+    let port_text = inner[close + 1..]
       .strip_prefix(':')
       .ok_or_else(|| format!("invalid listener address {address:?}"))?;
-    let port: u32 = port
-      .parse()
-      .map_err(|_| format!("invalid listener port {address:?}"))?;
-    return Ok((format!("[{}]", &inner[..close]), port));
-  }
-  let Some(colon) = address.rfind(':') else {
-    return Err(format!("invalid listener address {address:?}"));
+    (format!("[{}]", &inner[..close]), port_text)
+  } else {
+    let colon = address
+      .rfind(':')
+      .ok_or_else(|| format!("invalid listener address {address:?}"))?;
+    (address[..colon].to_string(), &address[colon + 1..])
   };
-  let host = address[..colon].to_string();
-  let port: u32 = address[colon + 1..]
+  let port: u32 = port_text
     .parse()
     .map_err(|_| format!("invalid listener port {address:?}"))?;
   Ok((host, port))

@@ -256,10 +256,7 @@ fn parse_target(value: &str) -> Result<TargetUrl, String> {
     None => rest,
   };
   let path = &rest[authority.len()..];
-  if path.starts_with('/') && path != "/" {
-    return Err(rejected());
-  }
-  if path.starts_with('?') || path.starts_with('#') {
+  if !matches!(path, "" | "/") {
     return Err(rejected());
   }
   if authority.is_empty() || authority.contains('@') {
@@ -300,19 +297,13 @@ fn is_loopback_host(host: &str) -> bool {
   if host == "localhost" {
     return true;
   }
-  if let Some(inner) = host
+  let inner = host
     .strip_prefix('[')
     .and_then(|rest| rest.strip_suffix(']'))
-  {
-    return inner
-      .parse::<std::net::IpAddr>()
-      .map(|ip| ip.is_loopback())
-      .unwrap_or(false);
-  }
-  host
+    .unwrap_or(host);
+  inner
     .parse::<std::net::IpAddr>()
-    .map(|ip| ip.is_loopback())
-    .unwrap_or(false)
+    .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub fn parse_config(args: &[String]) -> Result<ParseOutcome, String> {
@@ -442,10 +433,9 @@ fn parse_publisher(value: Option<OsString>) -> Result<Option<PathBuf>, String> {
 }
 
 fn parse_port(value: &str) -> Result<u16, String> {
-  let parsed: u32 = value
+  value
     .parse()
-    .map_err(|_| "HTTPS port must be between 1 and 65535".to_string())?;
-  u16::try_from(parsed).map_err(|_| "HTTPS port must be between 1 and 65535".to_string())
+    .map_err(|_| "HTTPS port must be between 1 and 65535".to_string())
 }
 
 /// Ports from a comma-separated list, as `-ignore 4774,9229` and the
