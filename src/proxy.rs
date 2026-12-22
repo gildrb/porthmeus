@@ -452,8 +452,8 @@ fn relay_upgrade(client: TcpStream, backend: TcpStream, head: &RequestHead, shar
       events: events[side],
       revents: 0,
     });
-    if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-      if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+    if let Err(error) = crate::sys::poll(&mut fds, -1) {
+      if error.kind() == ErrorKind::Interrupted {
         continue;
       }
       return;

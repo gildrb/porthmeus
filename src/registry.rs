@@ -136,7 +136,7 @@ fn record_path(pid: u32) -> PathBuf {
 /// Whether a process exists. Signal 0 checks without delivering anything.
 pub(crate) fn process_alive(pid: u32) -> bool {
   match i32::try_from(pid) {
-    Ok(pid) if pid > 0 => unsafe { libc::kill(pid, 0) == 0 },
+    Ok(pid) if pid > 0 => crate::signal::signal_pid(pid as u32, 0),
     _ => false,
   }
 }

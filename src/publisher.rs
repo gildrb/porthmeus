@@ -7,8 +7,8 @@ use crate::socket::{Cancellation, Operation};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, RawFd};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -170,14 +170,8 @@ fn read_frame(
 }
 
 fn nonblocking(fd: RawFd) -> Result<(), PublishError> {
-  let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-  if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-    return Err(failed(format!(
-      "configure publisher pipe: {}",
-      io::Error::last_os_error()
-    )));
-  }
-  Ok(())
+  crate::sys::set_nonblocking(fd)
+    .map_err(|error| failed(format!("configure publisher pipe: {error}")))
 }
 
 fn encode_line(value: &impl Serialize) -> Result<Vec<u8>, PublishError> {
@@ -192,17 +186,15 @@ fn encode_line(value: &impl Serialize) -> Result<Vec<u8>, PublishError> {
 
 /// Both directions must reach the kernel directly: buffered stdin could hide lease data from
 /// raw-fd polling, and buffered stdout could acknowledge bytes not yet written to the pipe.
-pub(crate) fn operational_io(input: RawFd, output: RawFd) -> Result<(File, File), PublishError> {
-  fn duplicate(fd: RawFd) -> Result<File, PublishError> {
-    let owned = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-    if owned < 0 {
-      return Err(failed(format!(
-        "duplicate publisher fd {fd}: {}",
-        io::Error::last_os_error()
-      )));
-    }
-    // fcntl returned a new descriptor owned only by this File, without opening any path.
-    let file = unsafe { File::from_raw_fd(owned) };
+pub(crate) fn operational_io(
+  input: BorrowedFd<'_>,
+  output: BorrowedFd<'_>,
+) -> Result<(File, File), PublishError> {
+  fn duplicate(fd: BorrowedFd<'_>) -> Result<File, PublishError> {
+    let owned = fd
+      .try_clone_to_owned()
+      .map_err(|error| failed(format!("duplicate publisher fd: {error}")))?;
+    let file = File::from(owned);
     nonblocking(file.as_raw_fd())?;
     Ok(file)
   }
@@ -228,17 +220,18 @@ pub fn main() -> i32 {
       return 2;
     }
   }
-  if unsafe { libc::geteuid() } != 0 {
+  if crate::sys::euid() != 0 {
     eprintln!("porthmeus-publisher requires root; use the administrator-installed launcher");
     return 1;
   }
-  let (mut input, mut output) = match operational_io(libc::STDIN_FILENO, libc::STDOUT_FILENO) {
-    Ok(streams) => streams,
-    Err(error) => {
-      eprintln!("{error}");
-      return 1;
-    }
-  };
+  let (mut input, mut output) =
+    match operational_io(std::io::stdin().as_fd(), std::io::stdout().as_fd()) {
+      Ok(streams) => streams,
+      Err(error) => {
+        eprintln!("{error}");
+        return 1;
+      }
+    };
   let result = serve(&mut input, &mut output, LocalApi::discover);
   match result {
     Ok(()) => 0,
@@ -659,9 +652,8 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use std::fs::File;
-  use std::os::fd::FromRawFd;
   use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+  use std::os::unix::net::UnixStream;
   use std::path::PathBuf;
   use std::sync::atomic::{AtomicU64, Ordering};
   use std::sync::{mpsc, LazyLock};
@@ -688,16 +680,8 @@ mod tests {
     }
   }
 
-  fn pipe() -> (File, File) {
-    let mut fds = [-1; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    for fd in fds {
-      assert_eq!(
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
-        0
-      );
-    }
-    unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+  fn pipe() -> (UnixStream, UnixStream) {
+    UnixStream::pair().unwrap()
   }
 
   fn reject_before_discovery(bytes: Vec<u8>) {
@@ -958,7 +942,7 @@ mod tests {
     let (input, _lease) = pipe();
     let (mut response, output) = pipe();
     let (_operational_input, mut operational_output) =
-      operational_io(input.as_raw_fd(), output.as_raw_fd()).unwrap();
+      operational_io(input.as_fd(), output.as_fd()).unwrap();
     operational_output.write_all(b"partial frame").unwrap();
     nonblocking(response.as_raw_fd()).unwrap();
     let operation = Operation::until(

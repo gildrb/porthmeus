@@ -591,6 +591,7 @@ fn first_notify(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
 mod tests {
   use super::*;
   use std::collections::HashMap;
+  use std::os::fd::AsFd;
   use std::os::unix::fs::DirBuilderExt;
   use std::os::unix::net::UnixListener;
   use std::sync::atomic::{AtomicU64, Ordering};
@@ -1092,7 +1093,7 @@ mod tests {
           )
         });
         fake.wait_for(stage);
-        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+        assert!(crate::signal::signal_pid(std::process::id(), libc::SIGTERM));
         publication.join().expect("publisher")
       });
       assert!(matches!(
@@ -1314,22 +1315,8 @@ mod tests {
     bytes
   }
 
-  fn publisher_pipe() -> (std::fs::File, std::fs::File) {
-    use std::os::fd::FromRawFd;
-    let mut fds = [-1; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    for fd in fds {
-      assert_eq!(
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
-        0
-      );
-    }
-    unsafe {
-      (
-        std::fs::File::from_raw_fd(fds[0]),
-        std::fs::File::from_raw_fd(fds[1]),
-      )
-    }
+  fn publisher_pipe() -> (UnixStream, UnixStream) {
+    UnixStream::pair().unwrap()
   }
 
   #[test]
@@ -1392,7 +1379,7 @@ mod tests {
     // Use the entry point's real descriptor constructor, not a fixture-only IO type.
     // Stdin's read-ahead would swallow this suffix while read_frame receives only 1024 bytes.
     let (mut operational_input, mut operational_output) =
-      crate::publisher::operational_io(input.as_raw_fd(), output.as_raw_fd()).unwrap();
+      crate::publisher::operational_io(input.as_fd(), output.as_fd()).unwrap();
     drop(input);
     drop(output);
     let socket = fake.api.socket.clone();

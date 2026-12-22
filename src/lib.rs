@@ -12,4 +12,5 @@ pub mod serve;
 mod session;
 pub mod signal;
 mod socket;
+mod sys;
 pub mod tailscale;

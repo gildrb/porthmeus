@@ -2,7 +2,7 @@
 
 use crate::signal::{self, Events};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -183,77 +183,33 @@ impl<'a> Operation<'a> {
   pub(crate) fn connect(&self, path: &Path) -> Result<UnixStream, Error> {
     self.check()?;
     let path = path.as_os_str().as_bytes();
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if path.len() >= address.sun_path.len() || path.contains(&0) {
-      return Err(io::Error::new(ErrorKind::InvalidInput, "invalid Unix socket path").into());
-    }
-    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (slot, &byte) in address.sun_path.iter_mut().zip(path) {
-      *slot = byte as libc::c_char;
-    }
-    let length =
-      (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1) as libc::socklen_t;
-    #[cfg(target_os = "macos")]
-    {
-      address.sun_len = length as u8;
-    }
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-      return Err(io::Error::last_os_error().into());
-    }
-    // Own the descriptor before any fallible operation.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-      return Err(io::Error::last_os_error().into());
-    }
-    #[cfg(target_os = "macos")]
-    {
-      let enabled: libc::c_int = 1;
-      if unsafe {
-        libc::setsockopt(
-          fd.as_raw_fd(),
-          libc::SOL_SOCKET,
-          libc::SO_NOSIGPIPE,
-          (&enabled as *const libc::c_int).cast(),
-          std::mem::size_of_val(&enabled) as libc::socklen_t,
-        )
-      } < 0
-      {
-        return Err(io::Error::last_os_error().into());
-      }
-    }
+    let fd = crate::sys::unix_socket()?;
     let stream = UnixStream::from(fd);
     stream.set_nonblocking(true)?;
     loop {
       self.check()?;
-      let result = unsafe {
-        libc::connect(
-          stream.as_raw_fd(),
-          (&address as *const libc::sockaddr_un).cast(),
-          length,
-        )
-      };
-      if result == 0 {
-        self.check()?;
-        return Ok(stream);
-      }
-      let error = io::Error::last_os_error();
-      match error.raw_os_error() {
-        Some(libc::EINPROGRESS | libc::EALREADY) => {
-          while !self.wait(stream.as_raw_fd(), libc::POLLOUT, self.deadline)? {}
-          if let Some(error) = stream.take_error()? {
-            return Err(error.into());
-          }
+      match crate::sys::connect_unix(stream.as_raw_fd(), path) {
+        Ok(()) => {
+          self.check()?;
           return Ok(stream);
         }
-        Some(libc::EAGAIN) => {
-          // A full Unix backlog is not a pending connect. Polling its
-          // writability would spin; retry within the same deadline.
-          self.pause(Duration::from_millis(25))?;
-        }
-        Some(libc::EINTR) => {}
-        Some(libc::EISCONN) => return Ok(stream),
-        _ => return Err(error.into()),
+        Err(error) => match error.raw_os_error() {
+          Some(libc::EINPROGRESS | libc::EALREADY) => {
+            while !self.wait(stream.as_raw_fd(), libc::POLLOUT, self.deadline)? {}
+            if let Some(error) = stream.take_error()? {
+              return Err(error.into());
+            }
+            return Ok(stream);
+          }
+          Some(libc::EAGAIN) => {
+            // A full Unix backlog is not a pending connect. Polling its
+            // writability would spin; retry within the same deadline.
+            self.pause(Duration::from_millis(25))?;
+          }
+          Some(libc::EINTR) => {}
+          Some(libc::EISCONN) => return Ok(stream),
+          _ => return Err(error.into()),
+        },
       }
     }
   }
@@ -333,23 +289,10 @@ mod tests {
     worker.join().unwrap();
   }
 
-  fn pipe() -> (std::fs::File, std::fs::File) {
-    let mut fds = [-1; 2];
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-    let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-    for fd in fds {
-      assert_eq!(
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
-        0
-      );
-      let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-      assert!(flags >= 0);
-      assert_eq!(
-        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
-        0
-      );
-    }
+  fn pipe() -> (UnixStream, UnixStream) {
+    let (reader, writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    writer.set_nonblocking(true).unwrap();
     (reader, writer)
   }
 

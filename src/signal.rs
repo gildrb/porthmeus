@@ -1,3 +1,6 @@
+use std::io::Read;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,7 +27,7 @@ pub fn last_signal() -> i32 {
 /// Self-pipe woken by signal handlers. The owning thread sleeps in poll(2)
 /// with no periodic wakeups, so an idle Porthmeus costs no CPU.
 pub struct Events {
-  read_fd: libc::c_int,
+  read: UnixStream,
 }
 
 /// Most descriptors `Events::wait_with` watches besides the signal pipe.
@@ -34,23 +37,21 @@ impl Events {
   /// Installs handlers for SIGINT, SIGTERM, SIGHUP, SIGCHLD, plus `extra`
   /// signals that should only wake the waiter.
   pub fn install(extra: &[libc::c_int]) -> Result<Self, String> {
-    let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-      return Err(format!(
-        "create signal pipe: {}",
-        std::io::Error::last_os_error()
-      ));
+    let (read, write) =
+      UnixStream::pair().map_err(|error| format!("create signal pipe: {error}"))?;
+    for stream in [&read, &write] {
+      stream
+        .set_nonblocking(true)
+        .map_err(|error| format!("configure signal pipe: {error}"))?;
     }
-    let (read_fd, write_fd) = (fds[0], fds[1]);
-    for fd in fds {
-      set_flags(fd)?;
-    }
-    WAKE_WRITE.store(write_fd, Ordering::SeqCst);
+    WAKE_WRITE.store(write.as_raw_fd(), Ordering::SeqCst);
+    // The handler writes this end for the process lifetime; no owner closes it.
+    std::mem::forget(write);
     let base = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGCHLD];
     for &signal in base.iter().chain(extra) {
       install_handler(signal)?;
     }
-    Ok(Self { read_fd })
+    Ok(Self { read })
   }
 
   /// Takes a pending termination signal, if any.
@@ -92,7 +93,7 @@ impl Events {
 
   fn drain(&self) {
     let mut buffer = [0u8; 64];
-    while unsafe { libc::read(self.read_fd, buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+    while matches!((&self.read).read(&mut buffer), Ok(read) if read > 0) {}
   }
 }
 
@@ -109,7 +110,7 @@ pub(crate) fn poll_with(
     revents: 0,
   };
   let mut fds = [blank; MAX_EXTRA + 1];
-  fds[0].fd = events.map_or(-1, |events| events.read_fd);
+  fds[0].fd = events.map_or(-1, |events| events.read.as_raw_fd());
   for (slot, &(fd, interests)) in fds[1..].iter_mut().zip(extra) {
     slot.fd = fd;
     slot.events = interests;
@@ -127,18 +128,17 @@ pub(crate) fn poll_with(
         libc::c_int::try_from(rounded).unwrap_or(libc::c_int::MAX)
       }
     };
-    let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
-    if result < 0 {
-      let error = std::io::Error::last_os_error();
-      if error.kind() != std::io::ErrorKind::Interrupted {
-        return Err(error);
-      }
-      if events.is_none() {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-          return Ok([false; MAX_EXTRA]);
+    match crate::sys::poll(&mut fds, millis) {
+      Ok(_) => {}
+      Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+        if events.is_none() {
+          if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok([false; MAX_EXTRA]);
+          }
+          continue;
         }
-        continue;
       }
+      Err(error) => return Err(error),
     }
     if fds[0].revents != 0 {
       if let Some(events) = events {
@@ -151,22 +151,6 @@ pub(crate) fn poll_with(
     }
     return Ok(ready);
   }
-}
-
-fn set_flags(fd: libc::c_int) -> Result<(), String> {
-  let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-  let descriptor = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-  if status < 0
-    || descriptor < 0
-    || unsafe { libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) } < 0
-    || unsafe { libc::fcntl(fd, libc::F_SETFD, descriptor | libc::FD_CLOEXEC) } < 0
-  {
-    return Err(format!(
-      "configure signal pipe: {}",
-      std::io::Error::last_os_error()
-    ));
-  }
-  Ok(())
 }
 
 fn install_handler(signal: libc::c_int) -> Result<(), String> {
@@ -260,11 +244,9 @@ mod tests {
 
   #[test]
   fn public_wait_preserves_indices_and_drains_only_its_signal_pipe() {
-    let (mut wake, mut sender) = UnixStream::pair().unwrap();
+    let (wake, mut sender) = UnixStream::pair().unwrap();
     wake.set_nonblocking(true).unwrap();
-    let events = Events {
-      read_fd: wake.as_raw_fd(),
-    };
+    let events = Events { read: wake };
     let (mut reader, mut writer) = UnixStream::pair().unwrap();
     sender.write_all(b"w").unwrap();
     writer.write_all(b"e").unwrap();
@@ -273,7 +255,7 @@ mod tests {
       [false, true],
     );
     assert_eq!(
-      wake.read(&mut [0]).unwrap_err().kind(),
+      (&events.read).read(&mut [0]).unwrap_err().kind(),
       std::io::ErrorKind::WouldBlock
     );
     let mut byte = [0];
@@ -285,9 +267,7 @@ mod tests {
   #[should_panic(expected = "too many descriptors to wait on")]
   fn public_wait_rejects_more_than_its_documented_capacity() {
     let (wake, _sender) = UnixStream::pair().unwrap();
-    let events = Events {
-      read_fd: wake.as_raw_fd(),
-    };
+    let events = Events { read: wake };
     events.wait_with(&[-1; MAX_EXTRA + 1], Some(Duration::ZERO));
   }
 }

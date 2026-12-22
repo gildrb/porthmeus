@@ -4,11 +4,13 @@ use crate::control::{self, Session};
 use crate::discovery::{self, Listener, ProcessInfo};
 use crate::registry::Route;
 use crate::signal::Events;
+use crate::sys::terminal;
 use crate::tailscale;
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::IpAddr;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -759,7 +761,7 @@ impl ListenerCache {
         Some(format!("Tailscale URLs unavailable: {error}")),
       ),
     };
-    let own_group = u32::try_from(unsafe { libc::getpgrp() }).ok();
+    let own_group = crate::sys::process_group();
     let mut rows = listener_rows(
       &processes,
       &listeners,
@@ -848,7 +850,7 @@ fn signal_listener(row: &ListenerRow, signal: Signal) -> Result<String, String> 
       "PID {pid} exited or changed; refresh before retrying."
     ));
   }
-  let own_group = u32::try_from(unsafe { libc::getpgrp() }).ok();
+  let own_group = crate::sys::process_group();
   let group = row.separate_group && Some(pid) != own_group;
   let number = match signal {
     Signal::Terminate => libc::SIGTERM,
@@ -915,6 +917,11 @@ fn interactive(state: &mut State, stdout: &mut dyn Write) -> Result<(), String> 
   let mut workers = Workers::start()?;
   let mut next_refresh = Instant::now();
   let mut input = [0u8; 64];
+  let mut input_file = std::io::stdin()
+    .as_fd()
+    .try_clone_to_owned()
+    .map(File::from)
+    .map_err(|error| format!("read terminal: {error}"))?;
   let mut decoder = Decoder::default();
   let mut escape_deadline: Option<Instant> = None;
   loop {
@@ -952,13 +959,10 @@ fn interactive(state: &mut State, stdout: &mut dyn Write) -> Result<(), String> 
     }
     let mut input_keys = Vec::new();
     if input_ready {
-      let read = unsafe { libc::read(libc::STDIN_FILENO, input.as_mut_ptr().cast(), input.len()) };
-      let Ok(read) = usize::try_from(read) else {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::Interrupted {
-          continue;
-        }
-        return Err(format!("read terminal: {error}"));
+      let read = match input_file.read(&mut input) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+        Err(error) => return Err(format!("read terminal: {error}")),
       };
       if read == 0 {
         return Ok(());
@@ -1508,73 +1512,6 @@ fn print_table(stdout: &mut dyn Write, state: &State) -> Result<(), String> {
     writeln!(stdout, "{}", safe_text(&line)).map_err(|error| error.to_string())?;
   }
   stdout.flush().map_err(|error| error.to_string())
-}
-
-mod terminal {
-  /// Raw-mode alternate screen; restored on drop, including during panics.
-  pub struct Raw {
-    original: libc::termios,
-  }
-
-  pub fn is_tty() -> bool {
-    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 }
-  }
-
-  impl Raw {
-    pub fn enter() -> Result<Self, String> {
-      let mut original: libc::termios = unsafe { std::mem::zeroed() };
-      if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut original) } != 0 {
-        return Err(format!(
-          "read terminal mode: {}",
-          std::io::Error::last_os_error()
-        ));
-      }
-      let mut raw = original;
-      // Keep ISIG: Ctrl-C arrives as SIGINT and ends the loop cleanly.
-      raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
-      raw.c_iflag &= !(libc::IXON | libc::ICRNL);
-      raw.c_cc[libc::VMIN] = 1;
-      raw.c_cc[libc::VTIME] = 0;
-      if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
-        return Err(format!(
-          "set terminal mode: {}",
-          std::io::Error::last_os_error()
-        ));
-      }
-      let terminal = Self { original };
-      write_str("\x1b[?1049h\x1b[?25l")?;
-      Ok(terminal)
-    }
-  }
-
-  impl Drop for Raw {
-    fn drop(&mut self) {
-      let _ = write_str("\x1b[?25h\x1b[?1049l");
-      unsafe {
-        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
-      }
-    }
-  }
-
-  fn write_str(text: &str) -> Result<(), String> {
-    use std::io::Write;
-    let mut stdout = std::io::stdout();
-    stdout
-      .write_all(text.as_bytes())
-      .and_then(|()| stdout.flush())
-      .map_err(|error| format!("write terminal: {error}"))
-  }
-
-  /// Columns and rows; 80x24 when the size cannot be read.
-  pub fn size() -> (usize, usize) {
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0;
-    if ok && size.ws_col > 0 && size.ws_row > 0 {
-      (usize::from(size.ws_col), usize::from(size.ws_row))
-    } else {
-      (80, 24)
-    }
-  }
 }
 
 #[cfg(test)]

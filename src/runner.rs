@@ -419,7 +419,7 @@ fn supervise(
     }
   };
   if terminal {
-    hand_terminal(unsafe { libc::getpgrp() });
+    hand_terminal(crate::sys::process_group_id());
   }
   if let Some((route, ready)) = route {
     let cleanup = route.stop(&mut std::io::stderr(), ready);
@@ -867,15 +867,7 @@ fn spawn_child(command: &[String], lock: RawFd) -> Result<ChildProcess, String> 
 /// meanwhile, since a background caller would otherwise be stopped by it.
 /// Async-signal-safe: the child runs it between fork and exec.
 pub(crate) fn hand_terminal(group: libc::pid_t) {
-  unsafe {
-    let mut block: libc::sigset_t = std::mem::zeroed();
-    let mut previous: libc::sigset_t = std::mem::zeroed();
-    libc::sigemptyset(&mut block);
-    libc::sigaddset(&mut block, libc::SIGTTOU);
-    libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut previous);
-    let _ = libc::tcsetpgrp(libc::STDIN_FILENO, group);
-    libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
-  }
+  crate::sys::hand_terminal(group);
 }
 
 fn terminate_child(child_state: &mut Option<ChildProcess>, signal_number: i32) {

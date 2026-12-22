@@ -237,18 +237,9 @@ fn listen_table() -> Result<Vec<ListenSocket>, String> {
 }
 
 fn dump_listeners(family: u8, sockets: &mut Vec<ListenSocket>) -> std::io::Result<()> {
-  use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-  let raw = unsafe {
-    libc::socket(
-      libc::AF_NETLINK,
-      libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
-      NETLINK_SOCK_DIAG,
-    )
-  };
-  if raw < 0 {
-    return Err(std::io::Error::last_os_error());
-  }
-  let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+  use std::io::{Read, Write};
+  let socket = crate::sys::netlink_socket(NETLINK_SOCK_DIAG)?;
+  let mut socket = std::fs::File::from(socket);
   let mut request = [0u8; NLMSG_HEADER + DIAG_REQUEST];
   request[0..4].copy_from_slice(&REQUEST_LENGTH.to_ne_bytes());
   request[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
@@ -258,34 +249,14 @@ fn dump_listeners(family: u8, sockets: &mut Vec<ListenSocket>) -> std::io::Resul
   request[16] = family;
   request[17] = IPPROTO_TCP;
   request[20..24].copy_from_slice(&(1u32 << TCP_LISTEN).to_ne_bytes());
-  let sent = unsafe {
-    libc::send(
-      socket.as_raw_fd(),
-      request.as_ptr().cast(),
-      request.len(),
-      0,
-    )
-  };
-  if sent < 0 {
-    return Err(std::io::Error::last_os_error());
-  }
+  socket.write_all(&request)?;
   // The kernel sizes each dump datagram to the reader's buffer.
   let mut buffer = [0u8; 16 * 1024];
   loop {
-    let received = unsafe {
-      libc::recv(
-        socket.as_raw_fd(),
-        buffer.as_mut_ptr().cast(),
-        buffer.len(),
-        0,
-      )
-    };
-    let Ok(received) = usize::try_from(received) else {
-      let error = std::io::Error::last_os_error();
-      if error.kind() == std::io::ErrorKind::Interrupted {
-        continue;
-      }
-      return Err(error);
+    let received = match socket.read(&mut buffer) {
+      Ok(received) => received,
+      Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+      Err(error) => return Err(error),
     };
     let mut offset = 0;
     while offset + NLMSG_HEADER <= received {

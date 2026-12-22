@@ -2,7 +2,7 @@
 //! the control socket's other end: even SIGKILL closes it and triggers cleanup.
 use crate::signal::Events;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
@@ -39,9 +39,7 @@ impl GuardedChild {
     unsafe {
       builder.pre_exec(move || {
         for descriptor in [inherited.as_raw_fd(), lock.unwrap_or(-1)] {
-          if descriptor >= 0 && libc::fcntl(descriptor, libc::F_SETFD, 0) < 0 {
-            return Err(std::io::Error::last_os_error());
-          }
+          crate::sys::clear_cloexec(descriptor)?;
         }
         Ok(())
       });
@@ -112,38 +110,35 @@ fn supervise(args: &[String]) -> Result<i32, String> {
     .ok_or("missing signal")?
     .parse()
     .map_err(|_| "invalid signal")?;
-  if fd < 3 || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+  if fd < 3 {
     return Err("invalid control descriptor".to_string());
   }
-  if lock >= 0 && unsafe { libc::fcntl(lock, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-    return Err("invalid lock descriptor".to_string());
+  // SAFETY: the parent inherited this control socket descriptor to the guardian.
+  let control = unsafe { crate::sys::adopt_inherited(fd) }
+    .map_err(|_| "invalid control descriptor".to_string())?;
+  let mut control = UnixStream::from(control);
+  if lock >= 0 {
+    crate::sys::set_cloexec(lock).map_err(|_| "invalid lock descriptor".to_string())?;
   }
-  let mut control = unsafe { UnixStream::from_raw_fd(fd) };
   let events = Events::install(&[])?;
   let program = args.get(3).ok_or("missing command")?;
-  let terminal = unsafe {
-    libc::isatty(libc::STDIN_FILENO) == 1 && libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp()
-  };
+  let terminal = crate::sys::foreground_terminal();
   let mut command = Command::new(program);
   command.args(&args[4..]);
-  unsafe {
-    command.pre_exec(move || {
-      if libc::setpgid(0, 0) != 0 {
-        return Err(std::io::Error::last_os_error());
-      }
-      if terminal {
-        crate::runner::hand_terminal(libc::getpgrp());
-      }
-      Ok(())
-    });
+  command.process_group(0);
+  if terminal {
+    unsafe {
+      command.pre_exec(|| {
+        crate::sys::hand_terminal(std::process::id() as libc::pid_t);
+        Ok(())
+      });
+    }
   }
   let mut child = command.spawn().map_err(|error| error.to_string())?;
   let pid = child.id();
-  unsafe {
-    libc::setpgid(pid as libc::pid_t, pid as libc::pid_t);
-  }
+  let _ = crate::sys::set_process_group(pid);
   if terminal {
-    crate::runner::hand_terminal(pid as libc::pid_t);
+    crate::sys::hand_terminal(pid as libc::pid_t);
   }
   let mut handshake = [0u8; 5];
   handshake[..4].copy_from_slice(&pid.to_ne_bytes());
@@ -191,19 +186,7 @@ fn supervise(args: &[String]) -> Result<i32, String> {
 /// Observe without reaping: the leader reserves its PID/PGID until the final
 /// group signal, so even rapid PID reuse cannot target an unrelated command.
 fn child_exited(pid: u32) -> std::io::Result<bool> {
-  let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-  if unsafe {
-    libc::waitid(
-      libc::P_PID,
-      pid as libc::id_t,
-      &mut info,
-      libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-    )
-  } < 0
-  {
-    return Err(std::io::Error::last_os_error());
-  }
-  Ok(info.si_signo != 0)
+  crate::sys::child_exited_unreaped(pid)
 }
 
 fn terminate_group(child: &mut Child, signal: i32) -> std::io::Result<std::process::ExitStatus> {

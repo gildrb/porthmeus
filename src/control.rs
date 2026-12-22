@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -97,7 +97,7 @@ struct ErrorBody<'a> {
 }
 
 pub(crate) fn private_directory(prefix: &str) -> Result<PathBuf, String> {
-  let uid = unsafe { libc::geteuid() };
+  let uid = crate::sys::euid();
   let base = std::env::var_os("XDG_RUNTIME_DIR")
     .map(PathBuf::from)
     .unwrap_or_else(std::env::temp_dir);
@@ -120,7 +120,7 @@ pub(crate) fn private_directory(prefix: &str) -> Result<PathBuf, String> {
     Err(error) => return Err(format!("create private session directory: {error}")),
   }
   let metadata = std::fs::symlink_metadata(&directory).map_err(|error| error.to_string())?;
-  if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+  if !metadata.is_dir() || !owned_by(&metadata, uid) {
     return Err(format!(
       "session directory must be private and owned by this user: {}",
       directory.display()
@@ -136,13 +136,17 @@ pub(crate) fn state_key(bytes: &[u8]) -> String {
   format!("{hash:016x}")
 }
 
+fn owned_by(metadata: &std::fs::Metadata, uid: u32) -> bool {
+  metadata.uid() == uid && metadata.mode() & 0o077 == 0
+}
+
+fn owned_privately(metadata: &std::fs::Metadata) -> bool {
+  owned_by(metadata, crate::sys::euid())
+}
+
 pub(crate) fn check_private_file(file: &File) -> Result<(), String> {
   let metadata = file.metadata().map_err(|error| error.to_string())?;
-  if !metadata.is_file()
-    || metadata.uid() != unsafe { libc::geteuid() }
-    || metadata.mode() & 0o077 != 0
-    || metadata.nlink() != 1
-  {
+  if !metadata.is_file() || !owned_privately(&metadata) || metadata.nlink() != 1 {
     return Err("session state must be a private, singly linked regular file".into());
   }
   Ok(())
@@ -151,11 +155,7 @@ pub(crate) fn check_private_file(file: &File) -> Result<(), String> {
 fn capture_metadata(file: &File) -> Result<std::fs::Metadata, String> {
   let metadata = file.metadata().map_err(|error| error.to_string())?;
   // A retained capture may already be unlinked; state-file names may not.
-  if !metadata.is_file()
-    || metadata.uid() != unsafe { libc::geteuid() }
-    || metadata.mode() & 0o077 != 0
-    || metadata.nlink() > 1
-  {
+  if !metadata.is_file() || !owned_privately(&metadata) || metadata.nlink() > 1 {
     return Err("managed capture must be a private regular file without extra links".into());
   }
   Ok(metadata)
@@ -171,11 +171,7 @@ fn remove_original_log(file: &File, path: &Path) -> Result<(), String> {
   if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
     return Ok(());
   }
-  if !current.is_file()
-    || current.uid() != unsafe { libc::geteuid() }
-    || current.mode() & 0o077 != 0
-    || current.nlink() != 1
-  {
+  if !current.is_file() || !owned_privately(&current) || current.nlink() != 1 {
     return Err("managed capture metadata changed before cleanup".into());
   }
   std::fs::remove_file(path).map_err(|error| error.to_string())
@@ -184,13 +180,10 @@ fn remove_original_log(file: &File, path: &Path) -> Result<(), String> {
 fn reclaim_finished_capture(file: &File, path: &Path) -> Result<bool, Failure> {
   // The caller has observed its retained helper exit. A collector can only
   // fork after acquiring this lease, and retains it until its own exit.
-  if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-    let error = std::io::Error::last_os_error();
-    return if error.kind() == std::io::ErrorKind::WouldBlock {
-      Ok(false)
-    } else {
-      Err(Failure::state(error))
-    };
+  match crate::sys::try_lock_exclusive(file) {
+    Ok(true) => {}
+    Ok(false) => return Ok(false),
+    Err(error) => return Err(Failure::state(error)),
   }
   remove_original_log(file, path).map_err(Failure::state)?;
   Ok(true)
@@ -212,10 +205,7 @@ fn new_id() -> Result<String, String> {
 }
 
 fn is_private_socket(metadata: &std::fs::Metadata) -> bool {
-  metadata.uid() == unsafe { libc::geteuid() }
-    && metadata.file_type().is_socket()
-    && metadata.mode() & 0o077 == 0
-    && metadata.nlink() == 1
+  owned_privately(metadata) && metadata.file_type().is_socket() && metadata.nlink() == 1
 }
 
 fn retire_socket(path: &Path, identity: (u64, u64)) -> std::io::Result<()> {
@@ -354,15 +344,10 @@ fn terminate_self(stream: &mut UnixStream, operation: &Operation<'_>) {
   // The endpoint is created just before runner installs its signal handlers.
   // Do not deliver a default-action SIGTERM in that tiny startup window.
   for _ in 0..100 {
-    let mut disposition: libc::sigaction = unsafe { std::mem::zeroed() };
-    let installed =
-      unsafe { libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut disposition) == 0 };
-    if installed && !matches!(disposition.sa_sigaction, libc::SIG_DFL | libc::SIG_IGN) {
+    if crate::sys::installed_handler(libc::SIGTERM).unwrap_or(false) {
       let _ = operation.write_all(stream, b"stopping");
       // Only our own supervisor, never a PID read from disk or a request.
-      unsafe {
-        libc::kill(libc::getpid(), libc::SIGTERM);
-      }
+      crate::signal::signal_pid(std::process::id(), libc::SIGTERM);
       return;
     }
     std::thread::sleep(Duration::from_millis(5));
@@ -917,18 +902,7 @@ impl ExitObserver {
       std::thread::Builder::new()
         .name("p-start-exit".into())
         .spawn(move || {
-          let result = loop {
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            if unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) }
-              == 0
-            {
-              break Ok(());
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-              break Err(error);
-            }
-          };
+          let result = crate::sys::wait_for_exit(pid);
           // This is the last action: receipt proves the observer cannot use this
           // PID again. Only ManagedProcess's retained Child ever reaps it.
           let _ = completed.send(result);
@@ -1172,10 +1146,11 @@ fn start(config: Config, args: &[String], log: &mut Option<File>) -> Result<Star
     .map_err(Failure::state)?;
   check_private_file(&launch).map_err(Failure::state)?;
   let deadline = Instant::now() + config.timeout * 2;
-  while unsafe { libc::flock(launch.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-    let error = std::io::Error::last_os_error();
-    if error.kind() != std::io::ErrorKind::WouldBlock {
-      return Err(Failure::state(error));
+  loop {
+    match crate::sys::try_lock_exclusive(&launch) {
+      Ok(true) => break,
+      Ok(false) => {}
+      Err(error) => return Err(Failure::state(error)),
     }
     if Instant::now() >= deadline + Duration::from_secs(5) {
       return Err(Failure::new(
@@ -1257,19 +1232,7 @@ fn start(config: Config, args: &[String], log: &mut Option<File>) -> Result<Star
     .stdout(Stdio::null())
     .stderr(Stdio::null());
   unsafe {
-    command.pre_exec(move || {
-      if libc::setsid() < 0 {
-        return Err(std::io::Error::last_os_error());
-      }
-      let mut blocked: libc::sigset_t = std::mem::zeroed();
-      libc::sigemptyset(&mut blocked);
-      libc::sigaddset(&mut blocked, libc::SIGHUP);
-      let failure = libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut());
-      if failure != 0 {
-        return Err(std::io::Error::from_raw_os_error(failure));
-      }
-      Ok(())
-    });
+    command.pre_exec(crate::sys::detach_session);
   }
   let child = match command.spawn() {
     Ok(child) => child,
@@ -1305,9 +1268,7 @@ fn managed(args: &[String]) -> i32 {
     Ok(log) => File::from(log),
     Err(_) => return 1,
   };
-  if capture_metadata(&log).is_err()
-    || unsafe { libc::flock(log.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
-  {
+  if capture_metadata(&log).is_err() || !matches!(crate::sys::try_lock_exclusive(&log), Ok(true)) {
     return 1;
   }
   // Only this supervisor owns completion's CLOEXEC writer. App descendants
@@ -1326,12 +1287,7 @@ fn managed(args: &[String]) -> i32 {
     .stdout(Stdio::from(log))
     .stderr(Stdio::null());
   unsafe {
-    command.pre_exec(move || {
-      if libc::fcntl(inherited.as_raw_fd(), libc::F_SETFD, 0) < 0 {
-        return Err(std::io::Error::last_os_error());
-      }
-      Ok(())
-    });
+    command.pre_exec(move || crate::sys::clear_cloexec(inherited.as_raw_fd()));
   }
   let mut capture = match command.spawn() {
     Ok(capture) => capture,
@@ -1344,24 +1300,24 @@ fn managed(args: &[String]) -> i32 {
     Ok(null) => null,
     Err(_) => return 1,
   };
-  if unsafe { libc::dup2(null.as_raw_fd(), 0) } < 0 {
+  if crate::sys::dup_to(null.as_raw_fd(), 0).is_err() {
     return 1;
   }
   drop(null);
   let Some(output) = capture.stdin.take() else {
     return 1;
   };
-  if unsafe { libc::dup2(output.as_raw_fd(), 1) < 0 || libc::dup2(output.as_raw_fd(), 2) < 0 } {
+  if crate::sys::dup_to(output.as_raw_fd(), 1).is_err()
+    || crate::sys::dup_to(output.as_raw_fd(), 2).is_err()
+  {
     return 1;
   }
   drop(output);
   let mut outcome = crate::runner::run_with_outcome(args[1..].to_vec());
   let _ = std::io::stdout().flush();
   let _ = std::io::stderr().flush();
-  unsafe {
-    libc::close(1);
-    libc::close(2);
-  }
+  crate::sys::close(1);
+  crate::sys::close(2);
   drop(completion);
   if !matches!(capture.wait(), Ok(status) if status.success())
     && outcome == crate::runner::RunOutcome::Exited(0)
@@ -1382,10 +1338,10 @@ fn inherited_stream(value: Option<&String>) -> Result<UnixStream, i32> {
   if fd < 3 {
     return Err(2);
   }
-  if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-    return Err(1);
-  }
-  Ok(unsafe { UnixStream::from_raw_fd(fd) })
+  // SAFETY: the caller inherited `fd` from the parent supervisor and this
+  // process owns it alone.
+  let owned = unsafe { crate::sys::adopt_inherited(fd) }.map_err(|_| 1)?;
+  Ok(UnixStream::from(owned))
 }
 
 fn logger(args: &[String]) -> i32 {
@@ -1926,10 +1882,7 @@ mod tests {
       .write(true)
       .open(&path)
       .unwrap();
-    assert_eq!(
-      unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-      0,
-    );
+    assert!(matches!(crate::sys::try_lock_exclusive(&lease), Ok(true)));
     let mut collector = lease.try_clone().unwrap();
     drop(lease);
     assert!(!reclaim_finished_capture(&retained, &path).unwrap());
@@ -2068,7 +2021,7 @@ mod tests {
       operation.write_all(&mut stream, b"stopping").unwrap();
       // Only this retained fixture child can be signaled; it is not reaped
       // until this exact private endpoint has accepted its stop request.
-      assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) }, 0);
+      assert!(crate::signal::signal_pid(pid, libc::SIGTERM));
       stopped.send(()).unwrap();
     });
     cleanup_spawned(&id, process, &failure, &directory.0, &log).unwrap();

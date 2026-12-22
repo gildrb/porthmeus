@@ -54,14 +54,10 @@ impl Identity {
       Err(error) => return Err(format!("open session lock: {error}")),
     };
     crate::control::check_private_file(&file)?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-      return Ok(false);
-    }
-    let error = std::io::Error::last_os_error();
-    if error.kind() == std::io::ErrorKind::WouldBlock {
-      Ok(true)
-    } else {
-      Err(format!("inspect session lock: {error}"))
+    match crate::sys::try_lock_exclusive(&file) {
+      Ok(true) => Ok(false),
+      Ok(false) => Ok(true),
+      Err(error) => Err(format!("inspect session lock: {error}")),
     }
   }
 }
@@ -97,28 +93,28 @@ impl SessionLock {
       .open(directory.join(format!("{}.lock", identity.key())))
       .map_err(|error| format!("open session lock: {error}"))?;
     crate::control::check_private_file(&file)?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-      let error = std::io::Error::last_os_error();
-      if error.kind() != std::io::ErrorKind::WouldBlock {
-        return Err(format!("lock session: {error}"));
-      }
-      let mut body = Vec::new();
-      file
-        .read_to_end(&mut body)
-        .map_err(|error| error.to_string())?;
-      if let Ok(record) = serde_json::from_slice::<Record>(&body) {
-        if record.identity != identity.bytes {
-          return Err("session lock identity collision; no command was started".to_string());
+    match crate::sys::try_lock_exclusive(&file) {
+      Ok(true) => {}
+      Ok(false) => {
+        let mut body = Vec::new();
+        file
+          .read_to_end(&mut body)
+          .map_err(|error| error.to_string())?;
+        if let Ok(record) = serde_json::from_slice::<Record>(&body) {
+          if record.identity != identity.bytes {
+            return Err("session lock identity collision; no command was started".to_string());
+          }
+          if crate::registry::process_alive(record.pid) && !record.routes.is_empty() {
+            return Ok(Acquisition::Reuse(record.routes));
+          }
         }
-        if crate::registry::process_alive(record.pid) && !record.routes.is_empty() {
-          return Ok(Acquisition::Reuse(record.routes));
-        }
+        return Err(
+          "this command is already starting or stopping in this directory; wait for its \
+           Porthmeus URL (or run `porthmeus url`) instead of starting another server"
+            .to_string(),
+        );
       }
-      return Err(
-        "this command is already starting or stopping in this directory; wait for its \
-         Porthmeus URL (or run `porthmeus url`) instead of starting another server"
-          .to_string(),
-      );
+      Err(error) => return Err(format!("lock session: {error}")),
     }
     // Never unlink a lock: a waiter must not acquire an old inode while a
     // third launch locks a replacement. Empty files cost no running RAM.
