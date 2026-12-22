@@ -25,11 +25,16 @@ name = "porthmeus"
 version = "0.6.1"
 dependencies = [
  "libc",
+ "porthmeus-core",
  "serde",
  "serde_json",
  "unicode-segmentation",
  "unicode-width",
 ]
+
+[[package]]
+name = "porthmeus-core"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"

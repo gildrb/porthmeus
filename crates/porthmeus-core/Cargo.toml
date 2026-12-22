@@ -1,0 +1,9 @@
+[package]
+name = "porthmeus-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Dependency-free scalar helpers verified with Anneal"
+license = "MIT"
+
+[dependencies]

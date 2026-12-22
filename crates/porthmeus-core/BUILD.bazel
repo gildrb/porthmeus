@@ -1,0 +1,10 @@
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_library(
+    name = "porthmeus_core",
+    srcs = ["src/lib.rs"],
+    crate_name = "porthmeus_core",
+    edition = "2021",
+)

@@ -2,3 +2,4 @@
 /target
 /.direnv
 /.envrc.local
+/bazel-*

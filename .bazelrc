@@ -1,0 +1,4 @@
+common --registry=https://raw.githubusercontent.com/bazelbuild/bazel-central-registry/main
+build --repo_env=CC=cc
+build --repo_env=CXX=c++
+test --test_output=errors

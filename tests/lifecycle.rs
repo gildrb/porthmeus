@@ -14,6 +14,38 @@ use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 static POSIX_SHELL: OnceLock<PathBuf> = OnceLock::new();
+
+fn runfiles_bin(variable: &str, cargo_path: Option<&str>) -> PathBuf {
+  if let Some(value) = std::env::var_os(variable) {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+      return path;
+    }
+    let root = std::env::var_os("RUNFILES_DIR").or_else(|| std::env::var_os("TEST_SRCDIR"));
+    if let Some(root) = root {
+      let candidate = PathBuf::from(root).join(&path);
+      if candidate.is_file() {
+        return candidate;
+      }
+    }
+    return path;
+  }
+  cargo_path
+    .map(PathBuf::from)
+    .expect("test binary path variable or Cargo test binary path")
+}
+
+fn porthmeus_bin() -> PathBuf {
+  runfiles_bin("PORTHMEUS_BIN", option_env!("CARGO_BIN_EXE_porthmeus"))
+}
+
+fn publisher_bin() -> PathBuf {
+  runfiles_bin(
+    "PORTHMEUS_PUBLISHER_BIN",
+    option_env!("CARGO_BIN_EXE_porthmeus-publisher"),
+  )
+}
+
 const LIMIT: Duration = Duration::from_secs(8);
 const FAKE: &str = concat!(
   r#"set -eu
@@ -113,12 +145,13 @@ struct Process {
 
 impl Process {
   fn start(mut command: Command) -> Self {
+    let program = command.get_program().to_owned();
     let mut child = command
       .stdin(Stdio::null())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped())
       .spawn()
-      .expect("start fixture process");
+      .unwrap_or_else(|error| panic!("start fixture process {program:?}: {error}"));
     let (sender, lines) = mpsc::channel();
     for stream in [
       Box::new(child.stdout.take().expect("stdout")) as Box<dyn Read + Send>,
@@ -244,7 +277,7 @@ impl Fixture {
   }
 
   fn command(&self, idle: &str, owned: bool) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_porthmeus"));
+    let mut command = Command::new(porthmeus_bin());
     command
       .current_dir(&self.directory)
       .env("XDG_RUNTIME_DIR", &self.directory)
@@ -317,7 +350,7 @@ impl Fixture {
   }
 
   fn prune_registry(&self) {
-    let output = Command::new(env!("CARGO_BIN_EXE_porthmeus"))
+    let output = Command::new(porthmeus_bin())
       .arg("url")
       .env("XDG_RUNTIME_DIR", &self.directory)
       .output()
@@ -769,7 +802,7 @@ fn startup_deadline_remains_independent_of_idle_expiry() {
 
 impl Fixture {
   fn api(&self, arguments: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_porthmeus"));
+    let mut command = Command::new(porthmeus_bin());
     command
       .current_dir(&self.directory)
       .env("XDG_RUNTIME_DIR", &self.directory)
@@ -855,7 +888,7 @@ impl ManagedSession {
 
 impl Drop for ManagedSession {
   fn drop(&mut self) {
-    let _ = Command::new(env!("CARGO_BIN_EXE_porthmeus"))
+    let _ = Command::new(porthmeus_bin())
       .args(["stop", &self.id, "--json"])
       .env("XDG_RUNTIME_DIR", &self.directory)
       .output();
@@ -3034,8 +3067,8 @@ fn actual_publisher_version_is_safe_and_nonroot_operation_refuses_before_input()
   use std::os::unix::process::CommandExt;
 
   let fixture = Fixture::new();
-  let binary = env!("CARGO_BIN_EXE_porthmeus-publisher");
-  let version = Command::new(binary)
+  let binary = publisher_bin();
+  let version = Command::new(&binary)
     .arg("--version")
     .output()
     .expect("publisher version");
@@ -3044,7 +3077,7 @@ fn actual_publisher_version_is_safe_and_nonroot_operation_refuses_before_input()
     String::from_utf8(version.stdout).expect("version UTF-8"),
     format!("{}\n", env!("CARGO_PKG_VERSION"))
   );
-  let mut command = Command::new(binary);
+  let mut command = Command::new(&binary);
   command.current_dir(&fixture.directory);
   let entries = || {
     let mut names: Vec<_> = fs::read_dir(&fixture.directory)
@@ -3056,7 +3089,7 @@ fn actual_publisher_version_is_safe_and_nonroot_operation_refuses_before_input()
   };
   if unsafe { libc::geteuid() } == 0 {
     let executable = fixture.directory.join("nonroot-publisher");
-    fs::copy(binary, &executable).expect("nonroot-accessible publisher executable");
+    fs::copy(&binary, &executable).expect("nonroot-accessible publisher executable");
     fs::set_permissions(&fixture.directory, fs::Permissions::from_mode(0o755))
       .expect("nonroot fixture traversal");
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))

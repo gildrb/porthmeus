@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": ".",
+    "crate_root": "src/lib.rs",
+    "crate_name": "porthmeus_core",
+    "edition": "2021",
+    "source_files": ["src/lib.rs"]
+  },
+  "scope": { "kind": "selected_unit", "roots": ["signal_id"] },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "proof/Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "proof/Proof.lean", "role": "proof" }
+    ]
+  }
+}

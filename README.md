@@ -199,8 +199,23 @@ Porthmeus never signals root PIDs; bounded cleanup reports failure rather than c
 
 Rust uses two spaces and a hard 100-character source limit, including comments and literals.
 Run `cargo fmt --check`, `sh scripts/check-style.sh`, and
-`cargo clippy --all-targets --locked -- -D warnings`; exercise the affected tests.
-The same checks gate CI and release preparation.
+`cargo clippy --all-targets --locked -- -D warnings`.
+
+Bazel builds the library, binaries and every test target with `rules_rust` and the locked
+crate universe:
+
+```sh
+bazel build //:porthmeus-bin //:porthmeus-publisher
+bazel test //...
+```
+
+`crates/porthmeus-core` holds the dependency-free scalar helpers proved with Anneal. From that
+directory run `cargo anneal verify --request anneal-request.json`, or `sh scripts/check-anneal.sh`.
+The Lean proof checks that every canonical `u32` returns `0` or itself, rejecting `0` and ids above
+`i32::MAX` before either reaches `libc::kill`; no extra hypotheses beyond the 32-bit input
+truncation are assumed. On NixOS the declarative `anneal` wrapper supplies the loader environment.
+
+CI runs the Bazel tests and the Cargo/Nix gates; the release workflow remains Cargo-based.
 
 ## References
 

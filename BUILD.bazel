@@ -1,0 +1,76 @@
+load("@crate_index//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+LIB_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = [
+        "src/main.rs",
+        "src/bin/**",
+    ],
+)
+
+rust_library(
+    name = "porthmeus",
+    srcs = LIB_SRCS,
+    compile_data = ["skills/porthmeus/SKILL.md"],
+    crate_name = "porthmeus",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True) + ["//crates/porthmeus-core:porthmeus_core"],
+)
+
+rust_binary(
+    name = "porthmeus-bin",
+    srcs = ["src/main.rs"],
+    crate_name = "porthmeus_bin",
+    edition = "2021",
+    deps = [":porthmeus"] + all_crate_deps(normal = True),
+)
+
+rust_binary(
+    name = "porthmeus-publisher",
+    srcs = ["src/bin/porthmeus-publisher.rs"],
+    crate_name = "porthmeus_publisher",
+    edition = "2021",
+    deps = [":porthmeus"],
+)
+
+rust_test(
+    name = "unit_tests",
+    crate = ":porthmeus",
+    edition = "2021",
+)
+
+rust_test(
+    name = "cli_tests",
+    srcs = ["tests/cli.rs"],
+    crate_name = "cli_tests",
+    edition = "2021",
+    deps = [":porthmeus"],
+)
+
+rust_test(
+    name = "tailscale_tests",
+    srcs = ["tests/tailscale.rs"],
+    crate_name = "tailscale_tests",
+    edition = "2021",
+    deps = [":porthmeus"],
+)
+
+rust_test(
+    name = "lifecycle_tests",
+    srcs = ["tests/lifecycle.rs"],
+    crate_name = "lifecycle_tests",
+    data = [
+        ":porthmeus-bin",
+        ":porthmeus-publisher",
+    ],
+    edition = "2021",
+    env = {
+        "PORTHMEUS_BIN": "$(rlocationpath :porthmeus-bin)",
+        "PORTHMEUS_PUBLISHER_BIN": "$(rlocationpath :porthmeus-publisher)",
+    },
+    deps = [":porthmeus"] + all_crate_deps(normal = True),
+)

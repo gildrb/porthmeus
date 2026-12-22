@@ -171,17 +171,19 @@ fn install_handler(signal: libc::c_int) -> Result<(), String> {
 
 /// Delivers a signal to the process group. Returns false when the group is gone.
 pub fn signal_process_group(process_group_id: u32, signal: libc::c_int) -> bool {
-  let Ok(pgid) = i32::try_from(process_group_id) else {
+  let pgid = porthmeus_core::signal_id(process_group_id);
+  if pgid == 0 {
     return false;
-  };
-  unsafe { libc::kill(-pgid, signal) == 0 }
+  }
+  crate::sys::send_signal(-(pgid as i32), signal)
 }
 
 pub fn signal_pid(pid: u32, signal: libc::c_int) -> bool {
-  let Ok(pid) = i32::try_from(pid) else {
+  let pid = porthmeus_core::signal_id(pid);
+  if pid == 0 {
     return false;
-  };
-  unsafe { libc::kill(pid, signal) == 0 }
+  }
+  crate::sys::send_signal(pid as i32, signal)
 }
 
 #[cfg(test)]

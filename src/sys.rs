@@ -116,6 +116,11 @@ pub(crate) fn hand_terminal(group: i32) {
   }
 }
 
+pub(crate) fn send_signal(target: i32, signal: libc::c_int) -> bool {
+  // SAFETY: callers pass a validated positive pid or its negated group id.
+  unsafe { libc::kill(target, signal) == 0 }
+}
+
 pub(crate) fn foreground_terminal() -> bool {
   use std::io::IsTerminal;
   // SAFETY: tcgetpgrp and getpgrp have no preconditions.
