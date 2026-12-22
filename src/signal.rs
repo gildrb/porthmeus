@@ -184,18 +184,6 @@ pub fn signal_pid(pid: u32, signal: libc::c_int) -> bool {
   unsafe { libc::kill(pid, signal) == 0 }
 }
 
-/// The group is alive unless the kernel reports it no longer exists.
-pub fn process_group_alive(process_group_id: u32) -> bool {
-  let Ok(pgid) = i32::try_from(process_group_id) else {
-    return false;
-  };
-  let result = unsafe { libc::kill(-pgid, 0) };
-  if result == 0 {
-    return true;
-  }
-  std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;

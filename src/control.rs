@@ -1062,17 +1062,17 @@ fn cleanup_spawned(
     return wait_for_cleanup(&path, id, deadline, CleanupProof::Spawned { process, log });
   }
   match request_stop(&path, id, deadline) {
-    Ok(()) => wait_for_cleanup(&path, id, deadline, CleanupProof::Spawned { process, log }),
+    Ok(()) => {}
     Err(error) if error.kind == FailureKind::Missing => {
       // Absence is not completion: this precise retained helper may not yet
       // have created Owner. Its cancellation status never replaces the error.
       if !process.cancel_until(deadline).map_err(Failure::control)? {
         return Err(Failure::stop_timeout());
       }
-      wait_for_cleanup(&path, id, deadline, CleanupProof::Spawned { process, log })
     }
-    Err(error) => Err(error),
+    Err(error) => return Err(error),
   }
+  wait_for_cleanup(&path, id, deadline, CleanupProof::Spawned { process, log })
 }
 
 fn await_ready(
