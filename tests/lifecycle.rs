@@ -276,6 +276,25 @@ impl Fixture {
     }
   }
 
+  fn untargeted(&self, idle: &str) -> Command {
+    let mut command = Command::new(porthmeus_bin());
+    command
+      .current_dir(&self.directory)
+      .env("XDG_RUNTIME_DIR", &self.directory)
+      .env("FAKE_STATE", &self.directory)
+      .env_remove("PORTHMEUS_IGNORE")
+      .env_remove("PORTHMEUS_PUBLISHER")
+      .args([
+        "--tailscale-cli",
+        self.directory.join("tailscale").to_str().expect("CLI path"),
+        "--idle-timeout",
+        idle,
+        "--timeout",
+        "5s",
+      ]);
+    command
+  }
+
   fn command(&self, idle: &str, owned: bool) -> Command {
     let mut command = Command::new(porthmeus_bin());
     command
@@ -417,6 +436,83 @@ impl Drop for Fixture {
   }
 }
 
+struct ExternalServer {
+  child: Child,
+  script: PathBuf,
+  port: u16,
+}
+
+impl ExternalServer {
+  fn start(fixture: &Fixture) -> Self {
+    let script = fixture.directory.join("vp");
+    fs::write(
+      &script,
+      "#!/bin/sh\nset -eu\nprintf 'launch\\n' >> launches\n\
+       \"$PORTHMEUS_TEST_BIN\" --exact server_fixture --nocapture &\n\
+       child=$!\ntrap 'kill \"$child\" 2>/dev/null || :' TERM INT HUP\n\
+       wait \"$child\"\n",
+    )
+    .expect("external server script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
+      .expect("executable external script");
+    let port_file = fixture.directory.join("external.port");
+    let mut command = Command::new(&script);
+    command
+      .arg("dev")
+      .current_dir(&fixture.directory)
+      .env(
+        "PORTHMEUS_TEST_BIN",
+        std::env::current_exe().expect("test executable"),
+      )
+      .env("PORTHMEUS_SERVER_FIXTURE", &port_file)
+      .stdin(Stdio::null())
+      .stdout(Stdio::null())
+      .stderr(Stdio::null());
+    {
+      use std::os::unix::process::CommandExt;
+      command.process_group(0);
+    }
+    let child = command.spawn().expect("start external server");
+    wait_until(|| port_file.exists());
+    let port = fs::read_to_string(&port_file)
+      .expect("external port")
+      .parse()
+      .expect("port number");
+    Self {
+      child,
+      script,
+      port,
+    }
+  }
+
+  fn pid(&self) -> u32 {
+    self.child.id()
+  }
+}
+
+impl Drop for ExternalServer {
+  fn drop(&mut self) {
+    let group = self.child.id() as libc::pid_t;
+    unsafe {
+      libc::kill(-group, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + LIMIT;
+    let mut exited = false;
+    while !exited && Instant::now() < deadline {
+      exited = matches!(self.child.try_wait(), Ok(Some(_)));
+      if !exited {
+        std::thread::sleep(Duration::from_millis(10));
+      }
+    }
+    if !exited {
+      unsafe {
+        libc::kill(-group, libc::SIGKILL);
+      }
+      let _ = self.child.wait();
+    }
+  }
+}
+
 fn read_pid(path: &Path) -> u32 {
   fs::read_to_string(path)
     .expect("pid file")
@@ -509,6 +605,71 @@ fn server_fixture() {
       }
     });
   }
+}
+
+#[test]
+fn foreground_adopts_existing_same_project_server_without_owning_it() {
+  let fixture = Fixture::new();
+  let external = ExternalServer::start(&fixture);
+  let mut command = fixture.untargeted("0.4s");
+  command.arg(&external.script).arg("dev");
+  let mut process = Process::start(command);
+  let url = process.ready();
+  let authority = url.trim_start_matches("https://").trim_end_matches('/');
+  let response = fixture.request(authority, None);
+  assert!(response.contains("200 OK"), "{response}");
+  assert!(process.wait().success());
+  wait_until(|| process.output().contains("idle timeout reached"));
+  assert_eq!(
+    fs::read_to_string(fixture.directory.join("launches")).expect("launch marker"),
+    "launch\n"
+  );
+  assert!(
+    running(external.pid()),
+    "adopted server survives idle cleanup"
+  );
+  fixture.assert_clean(false);
+  assert!(
+    running(external.pid()),
+    "adopted server survives route cleanup"
+  );
+}
+
+#[test]
+fn detached_start_adopts_existing_same_project_server_without_owning_it() {
+  let fixture = Fixture::new();
+  let external = ExternalServer::start(&fixture);
+  let mut command = fixture.api(&["start", "--json", "--tailscale-cli"]);
+  command
+    .env_remove("PORTHMEUS_PUBLISHER")
+    .arg(fixture.directory.join("tailscale"))
+    .args(["--idle-timeout", "0", "--timeout", "5s"])
+    .arg(&external.script)
+    .arg("dev");
+  let started = json_output(command, 0);
+  let managed = ManagedSession::remember(&fixture, &started["session"]);
+  assert_eq!(started["reused"], false);
+  assert_eq!(
+    started["session"]["primary_route"]["local_port"],
+    serde_json::json!(external.port)
+  );
+  let url = started["session"]["primary_route"]["url"]
+    .as_str()
+    .expect("published URL");
+  let authority = url.trim_start_matches("https://").trim_end_matches('/');
+  let response = fixture.request(authority, Some(&format!("https://{authority}")));
+  assert!(response.contains("200 OK"), "{response}");
+  assert_eq!(
+    fs::read_to_string(fixture.directory.join("launches")).expect("launch marker"),
+    "launch\n"
+  );
+  assert!(running(external.pid()), "adopted server is live");
+  json_output(fixture.api(&["stop", &managed.id, "--json"]), 0);
+  fixture.assert_clean(false);
+  assert!(
+    running(external.pid()),
+    "stop only unpublishes the adopted server"
+  );
 }
 
 #[test]

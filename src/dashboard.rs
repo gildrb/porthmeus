@@ -1746,6 +1746,7 @@ mod tests {
         pgid: 88,
         name: "external".into(),
         command: "external serve".into(),
+        argv: vec!["external".into(), "serve".into()],
       },
       directory: "/external".into(),
       endpoints: vec!["127.0.0.1:8080".into()],

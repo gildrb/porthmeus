@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 /// Once the URL is printed, Porthmeus sleeps until a signal, child exit, or
 /// connection arrives.
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// An adopted server is not our child, so no SIGCHLD wakes us when it exits.
+const ADOPTED_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_SERVE_ATTEMPTS: usize = 4;
 
 /// Foreground `tailscale serve` CLI, used only without a LocalAPI socket.
@@ -367,10 +369,24 @@ fn supervise(
     }
   }
 
-  // Spawn the dev command in its own process group.
+  // Spawn the dev command in its own process group, unless the same command
+  // is already running in this project outside Porthmeus.
+  let mut existing: Option<u32> = None;
   let mut child_state: Option<ChildProcess> = None;
   if !c.command.is_empty() {
-    child_state = Some(spawn_child(&c.command, session.fd()).map_err(Failure::error)?);
+    if c.target.is_none() {
+      existing = discovery::existing_server(&c.command, session.cwd()).map_err(Failure::error)?;
+      if let Some(pid) = existing {
+        let _ = writeln!(
+          std::io::stderr(),
+          "porthmeus: reusing already-running `{}` (pid {pid}); Porthmeus will not stop it",
+          c.command.join(" ")
+        );
+      }
+    }
+    if existing.is_none() {
+      child_state = Some(spawn_child(&c.command, session.fd()).map_err(Failure::error)?);
+    }
   }
   let run = Run {
     events,
@@ -385,6 +401,7 @@ fn supervise(
     session,
     activity: Arc::new(Activity::default()),
     idle_timeout: c.idle_timeout,
+    existing,
   };
   let terminal = child_state.as_ref().is_some_and(|child| child.terminal);
   let (exit, route) = run.execute(stdout, c.target.clone(), &mut child_state);
@@ -462,6 +479,8 @@ struct Run<'a> {
   session: &'a SessionLock,
   activity: Arc<Activity>,
   idle_timeout: Duration,
+  /// Root PID of an already-running command adopted instead of spawned.
+  existing: Option<u32>,
 }
 
 impl Run<'_> {
@@ -606,6 +625,8 @@ impl Run<'_> {
     if !matches!(self.publication, Publication::Cli(_)) {
       if let Some(child) = child_state {
         targets.extend(discovery::other_targets(child.pid, target.port));
+      } else if let Some(pid) = self.existing {
+        targets.extend(discovery::other_existing_targets(pid, target.port));
       }
     }
     let mut taken = BTreeSet::new();
@@ -633,10 +654,13 @@ impl Run<'_> {
     Ok(published)
   }
 
-  /// Polls the child's processes for its loopback listener.
+  /// Polls the child's processes for its loopback listener, or the adopted
+  /// external server's ppid descendants.
   fn discover(&self, child_state: &mut Option<ChildProcess>) -> Result<TargetUrl, Exit> {
-    let Some(root_pid) = child_state.as_ref().map(|child| child.pid) else {
-      return Err(failed("provide a command or --target"));
+    let (root_pid, adopted) = match (child_state.as_ref(), self.existing) {
+      (Some(child), _) => (child.pid, false),
+      (None, Some(pid)) => (pid, true),
+      (None, None) => return Err(failed("provide a command or --target")),
     };
     loop {
       if let Some(signal_number) = self.events.take_signal() {
@@ -645,7 +669,17 @@ impl Run<'_> {
       if let Some(code) = child_exit_code(child_state) {
         return Err(Exit::ChildExited(code));
       }
-      let unready = match discovery::discover_target(root_pid, self.ignore) {
+      if adopted && !crate::registry::process_alive(root_pid) {
+        return Err(failed(format!(
+          "already-running server process {root_pid} exited before startup completed"
+        )));
+      }
+      let discovery = if adopted {
+        discovery::discover_existing(root_pid, self.ignore)
+      } else {
+        discovery::discover_target(root_pid, self.ignore)
+      };
+      let unready = match discovery {
         Ok(discovery::Discovery::Found(target)) => return Ok(target),
         Ok(discovery::Discovery::Pending(probes)) => probes,
         Err(error) => return Err(failed(error)),
@@ -691,6 +725,13 @@ impl Run<'_> {
       if let Some(code) = child_exit_code(child_state) {
         return Exit::ChildExited(code);
       }
+      if let Some(pid) = self.existing {
+        if !crate::registry::process_alive(pid) {
+          return failed(format!(
+            "already-running server process {pid} exited; Porthmeus unpublished its routes"
+          ));
+        }
+      }
       if self
         .activity
         .remaining(self.idle_timeout)
@@ -712,6 +753,11 @@ impl Run<'_> {
         },
       };
       let timeout = min_timeout(timeout, self.activity.remaining(self.idle_timeout));
+      let timeout = if self.existing.is_some() {
+        min_timeout(timeout, Some(ADOPTED_POLL_INTERVAL))
+      } else {
+        timeout
+      };
       let [route_ready, _] = self.events.wait_with(&[route.fd()], timeout);
       route_readable = route_ready;
     }

@@ -65,6 +65,7 @@ impl Identity {
 pub(crate) struct SessionLock {
   file: File,
   identity: Vec<u8>,
+  cwd: std::path::PathBuf,
   control: crate::control::Owner,
 }
 
@@ -122,6 +123,7 @@ impl SessionLock {
     let session = Self {
       file,
       identity: identity.bytes,
+      cwd: identity.cwd,
       control,
     };
     session.publish(&[])?;
@@ -130,6 +132,10 @@ impl SessionLock {
 
   pub(crate) fn fd(&self) -> RawFd {
     self.file.as_raw_fd()
+  }
+
+  pub(crate) fn cwd(&self) -> &std::path::Path {
+    &self.cwd
   }
 
   pub(crate) fn finish(&self, outcome: crate::runner::RunOutcome) -> Result<(), String> {

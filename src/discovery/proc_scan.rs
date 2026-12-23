@@ -77,22 +77,23 @@ pub fn process_table() -> Vec<ProcessInfo> {
     let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
       .map(|text| text.trim_end().to_string())
       .unwrap_or_default();
-    let command = std::fs::read(format!("/proc/{pid}/cmdline"))
+    let argv: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
       .map(|bytes| {
         bytes
           .split(|byte| *byte == 0)
           .filter(|part| !part.is_empty())
-          .map(String::from_utf8_lossy)
-          .collect::<Vec<_>>()
-          .join(" ")
+          .map(|part| String::from_utf8_lossy(part).into_owned())
+          .collect()
       })
       .unwrap_or_default();
+    let command = argv.join(" ");
     processes.push(ProcessInfo {
       pid,
       ppid,
       pgid,
       name,
       command,
+      argv,
     });
   }
   processes

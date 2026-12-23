@@ -25,12 +25,17 @@ pub fn process_table() -> Vec<ProcessInfo> {
       .and_then(|program| program.rsplit('/').next())
       .unwrap_or_default()
       .to_string();
+    let argv = command
+      .split_whitespace()
+      .map(str::to_string)
+      .collect::<Vec<_>>();
     processes.push(ProcessInfo {
       pid,
       ppid,
       pgid,
       name,
       command,
+      argv,
     });
   }
   processes

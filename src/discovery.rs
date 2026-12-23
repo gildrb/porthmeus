@@ -1,7 +1,8 @@
 use crate::cli::TargetUrl;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::time::Duration;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
@@ -22,6 +23,7 @@ pub struct ProcessInfo {
   pub pgid: u32,
   pub name: String,
   pub command: String,
+  pub argv: Vec<String>,
 }
 
 /// A process owned by the spawned child, with its parent.
@@ -85,7 +87,17 @@ pub fn describe(probes: &[Probe]) -> String {
 /// (`target`). Returns Pending while nothing is selectable. Multiple ready
 /// listeners are ambiguous; select explicitly with --target or --ignore.
 pub fn discover_target(root_pid: u32, ignore: &[u16]) -> Result<Discovery, String> {
-  let owned = owned_processes(root_pid);
+  discover_in(&owned_processes(root_pid), ignore)
+}
+
+/// Like `discover_target`, for a process Porthmeus adopted instead of spawning:
+/// only its ppid descendants belong to it, never a shared process group's
+/// unrelated members.
+pub fn discover_existing(root_pid: u32, ignore: &[u16]) -> Result<Discovery, String> {
+  discover_in(&descendant_processes(root_pid), ignore)
+}
+
+fn discover_in(owned: &[OwnedProcess], ignore: &[u16]) -> Result<Discovery, String> {
   if owned.is_empty() {
     return Ok(Discovery::Pending(Vec::new()));
   }
@@ -94,7 +106,7 @@ pub fn discover_target(root_pid: u32, ignore: &[u16]) -> Result<Discovery, Strin
     .into_iter()
     .filter(|listener| !is_ignored(&listener.address, ignore))
     .collect();
-  let probes = probe_listeners(shallowest(&owned, listeners));
+  let probes = probe_listeners(shallowest(owned, listeners));
   select_target(probes)
 }
 
@@ -134,7 +146,16 @@ pub fn target(probe: &Probe) -> Result<TargetUrl, String> {
 /// published too, each on its own route. The ignore list selects the app and
 /// does not hide what the dev server exposes.
 pub fn other_targets(root_pid: u32, primary_port: u16) -> Vec<TargetUrl> {
-  let owned = owned_processes(root_pid);
+  other_targets_in(&owned_processes(root_pid), primary_port)
+}
+
+/// Like `other_targets`, for an adopted external process: only its ppid
+/// descendants, never unrelated members of its process group.
+pub fn other_existing_targets(root_pid: u32, primary_port: u16) -> Vec<TargetUrl> {
+  other_targets_in(&descendant_processes(root_pid), primary_port)
+}
+
+fn other_targets_in(owned: &[OwnedProcess], primary_port: u16) -> Vec<TargetUrl> {
   let pids: Vec<u32> = owned.iter().map(|process| process.pid).collect();
   let Ok(listeners) = loopback_listeners(&pids) else {
     return Vec::new();
@@ -189,6 +210,175 @@ fn shallowest(owned: &[OwnedProcess], listeners: Vec<LoopbackListener>) -> Vec<S
     .into_iter()
     .filter(|(depth, _)| *depth == minimum)
     .map(|(_, address)| address)
+    .collect()
+}
+
+fn basename(token: &str) -> &str {
+  token.rsplit('/').next().unwrap_or(token)
+}
+
+/// Whether a process argv token names the requested program. Wrappers such as
+/// Node expose `vp.js` or `vp-cli.js` for a requested `vp`; the suffix must
+/// start at a `.` or `-` boundary after the program name.
+fn program_matches(requested: &str, candidate: &str) -> bool {
+  let requested = basename(requested);
+  if requested.is_empty() {
+    return false;
+  }
+  let candidate = basename(candidate);
+  candidate == requested
+    || candidate
+      .strip_prefix(requested)
+      .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('-'))
+}
+
+/// Whether a process argv ends with the requested command. Leading wrapper
+/// tokens (an interpreter, for example) are allowed; extra trailing arguments
+/// are not.
+fn command_matches(requested: &[String], argv: &[String]) -> bool {
+  let Some(first) = requested.first() else {
+    return false;
+  };
+  if argv.len() < requested.len() {
+    return false;
+  }
+  let offset = argv.len() - requested.len();
+  program_matches(first, &argv[offset]) && argv[offset + 1..] == requested[1..]
+}
+
+/// Processes that must never be adopted as the requested server: this process,
+/// its ancestors, and its descendants. Siblings and cousins are not excluded.
+fn excluded_pids(parents: &HashMap<u32, u32>, current_pid: u32) -> BTreeSet<u32> {
+  let mut excluded = BTreeSet::new();
+  excluded.insert(current_pid);
+  let mut seen = BTreeSet::from([current_pid]);
+  let mut current = current_pid;
+  while let Some(&parent) = parents.get(&current) {
+    if parent == current || !seen.insert(parent) {
+      break;
+    }
+    excluded.insert(parent);
+    current = parent;
+  }
+  let mut frontier = vec![current_pid];
+  while let Some(pid) = frontier.pop() {
+    for (&candidate, &ppid) in parents {
+      if ppid == pid && excluded.insert(candidate) {
+        frontier.push(candidate);
+      }
+    }
+  }
+  excluded
+}
+
+fn has_matched_ancestor(pid: u32, parents: &HashMap<u32, u32>, matched: &BTreeSet<u32>) -> bool {
+  let mut current = pid;
+  let mut seen = BTreeSet::from([pid]);
+  while let Some(&parent) = parents.get(&current) {
+    if parent == current || !seen.insert(parent) {
+      break;
+    }
+    if matched.contains(&parent) {
+      return true;
+    }
+    current = parent;
+  }
+  false
+}
+
+/// Selects the one already-running process that serves the requested command
+/// in the canonical working directory. Matched children of a matched ancestor
+/// collapse to that root; unrelated roots are ambiguous.
+fn select_existing(
+  processes: &[ProcessInfo],
+  directories: &HashMap<u32, String>,
+  cwd: &Path,
+  requested: &[String],
+  current_pid: u32,
+) -> Result<Option<u32>, String> {
+  if requested.is_empty() {
+    return Ok(None);
+  }
+  let parents: HashMap<u32, u32> = processes
+    .iter()
+    .map(|process| (process.pid, process.ppid))
+    .collect();
+  let excluded = excluded_pids(&parents, current_pid);
+  let mut matched = BTreeSet::new();
+  for process in processes {
+    if excluded.contains(&process.pid) || !command_matches(requested, &process.argv) {
+      continue;
+    }
+    let Some(directory) = directories.get(&process.pid) else {
+      continue;
+    };
+    let Ok(directory) = std::fs::canonicalize(directory) else {
+      continue;
+    };
+    if directory == cwd {
+      matched.insert(process.pid);
+    }
+  }
+  let roots: Vec<u32> = matched
+    .iter()
+    .copied()
+    .filter(|pid| !has_matched_ancestor(*pid, &parents, &matched))
+    .collect();
+  match roots.as_slice() {
+    [] => Ok(None),
+    [root] => Ok(Some(*root)),
+    roots => Err(format!(
+      "multiple matching servers are already running in {}: pids {}; stop the extras or \
+       select one with --target",
+      cwd.display(),
+      roots
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+    )),
+  }
+}
+
+/// Finds an already-running same-project server for `command` without owning
+/// it. Returns its root PID, or an error when several unrelated matches exist.
+pub fn existing_server(command: &[String], cwd: &Path) -> Result<Option<u32>, String> {
+  if command.is_empty() {
+    return Ok(None);
+  }
+  let processes = process_table();
+  let candidates: Vec<u32> = processes
+    .iter()
+    .filter(|process| command_matches(command, &process.argv))
+    .map(|process| process.pid)
+    .collect();
+  if candidates.is_empty() {
+    return Ok(None);
+  }
+  let directories = working_directories(&candidates);
+  select_existing(&processes, &directories, cwd, command, std::process::id())
+}
+
+/// The root and its ppid descendants, excluding process-group siblings.
+fn descendant_processes(root_pid: u32) -> Vec<OwnedProcess> {
+  let processes = process_table();
+  let mut owned: BTreeMap<u32, u32> = BTreeMap::new();
+  if let Some(root) = processes.iter().find(|process| process.pid == root_pid) {
+    owned.insert(root.pid, root.ppid);
+  }
+  let mut visited = BTreeSet::from([root_pid]);
+  let mut frontier = vec![root_pid];
+  while let Some(pid) = frontier.pop() {
+    for process in &processes {
+      if process.ppid == pid && visited.insert(process.pid) {
+        owned.insert(process.pid, process.ppid);
+        frontier.push(process.pid);
+      }
+    }
+  }
+  owned
+    .into_iter()
+    .map(|(pid, ppid)| OwnedProcess { pid, ppid })
     .collect()
 }
 
@@ -396,6 +586,150 @@ mod tests {
         port: 3000
       })
     );
+  }
+
+  fn process(pid: u32, ppid: u32, argv: &[&str]) -> ProcessInfo {
+    ProcessInfo {
+      pid,
+      ppid,
+      pgid: pid,
+      name: argv.first().copied().unwrap_or_default().to_string(),
+      command: argv.join(" "),
+      argv: argv.iter().map(|token| token.to_string()).collect(),
+    }
+  }
+
+  fn cwd_fixture(label: &str) -> std::path::PathBuf {
+    let directory =
+      std::env::temp_dir().join(format!("p-discovery-cwd-{}-{label}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    directory.canonicalize().unwrap()
+  }
+
+  #[test]
+  fn command_suffix_matching_accepts_wrappers_and_rejects_extra_args() {
+    let requested =
+      |tokens: &[&str]| -> Vec<String> { tokens.iter().map(|token| token.to_string()).collect() };
+    let argv =
+      |tokens: &[&str]| -> Vec<String> { tokens.iter().map(|token| token.to_string()).collect() };
+    let vp_dev = requested(&["vp", "dev"]);
+    assert!(command_matches(
+      &vp_dev,
+      &argv(&["node", "node_modules/.bin/vp", "dev"])
+    ));
+    assert!(command_matches(
+      &vp_dev,
+      &argv(&["node", "/usr/local/bin/vp.js", "dev"])
+    ));
+    assert!(command_matches(
+      &vp_dev,
+      &argv(&["node", "vp-cli.js", "dev"])
+    ));
+    assert!(command_matches(
+      &requested(&["npm"]),
+      &argv(&["node", "npm-cli.js"])
+    ));
+    assert!(command_matches(
+      &requested(&["/project/vp", "dev"]),
+      &argv(&["sh", "/project/vp", "dev"])
+    ));
+    assert!(!command_matches(
+      &vp_dev,
+      &argv(&["node", "vp.js", "dev", "--extra"])
+    ));
+    assert!(!command_matches(
+      &vp_dev,
+      &argv(&["node", "vp.js", "build"])
+    ));
+    assert!(!command_matches(
+      &requested(&["vp"]),
+      &argv(&["node", "vp.js", "dev"])
+    ));
+    assert!(!command_matches(&requested(&[]), &argv(&["vp"])));
+    assert!(!command_matches(&requested(&["vp"]), &argv(&[])));
+  }
+
+  #[test]
+  fn existing_server_selector_requires_canonical_cwd_and_unique_root() {
+    let cwd = cwd_fixture("main");
+    let other = cwd_fixture("other");
+    let directories = |entries: &[(u32, &std::path::Path)]| -> HashMap<u32, String> {
+      entries
+        .iter()
+        .map(|(pid, path)| (*pid, path.to_string_lossy().into_owned()))
+        .collect()
+    };
+    let requested = vec!["vp".to_string(), "dev".to_string()];
+    let matching = |pid: u32, ppid: u32| process(pid, ppid, &["node", "vp.js", "dev"]);
+
+    let processes = vec![matching(100, 1)];
+    assert_eq!(
+      select_existing(
+        &processes,
+        &directories(&[(100, &other)]),
+        &cwd,
+        &requested,
+        10
+      ),
+      Ok(None)
+    );
+    assert_eq!(
+      select_existing(
+        &processes,
+        &directories(&[(100, &cwd)]),
+        &cwd,
+        &requested,
+        10
+      ),
+      Ok(Some(100))
+    );
+
+    // Current process, ancestors and descendants are never adopted; a sibling
+    // under the same ancestor is.
+    let tree = vec![
+      matching(5, 1),
+      process(10, 5, &["porthmeus", "vp", "dev"]),
+      matching(11, 5),
+      matching(12, 10),
+    ];
+    let dirs = directories(&[(5, &cwd), (10, &cwd), (11, &cwd), (12, &cwd)]);
+    assert_eq!(
+      select_existing(&tree, &dirs, &cwd, &requested, 10),
+      Ok(Some(11))
+    );
+    assert_eq!(
+      select_existing(
+        &tree
+          .iter()
+          .filter(|process| process.pid != 11)
+          .cloned()
+          .collect::<Vec<_>>(),
+        &dirs,
+        &cwd,
+        &requested,
+        10
+      ),
+      Ok(None)
+    );
+
+    // A matched ancestor and its matched descendants collapse to the root.
+    let nested = vec![matching(20, 1), matching(21, 20), matching(22, 21)];
+    let dirs = directories(&[(20, &cwd), (21, &cwd), (22, &cwd)]);
+    assert_eq!(
+      select_existing(&nested, &dirs, &cwd, &requested, 10),
+      Ok(Some(20))
+    );
+
+    // Two unrelated roots are ambiguous and name both PIDs.
+    let multiple = vec![matching(30, 1), matching(31, 1)];
+    let dirs = directories(&[(30, &cwd), (31, &cwd)]);
+    let error = select_existing(&multiple, &dirs, &cwd, &requested, 10).expect_err("ambiguous");
+    assert!(error.contains("30") && error.contains("31"), "{error}");
+    assert!(error.contains("--target"), "{error}");
+    assert!(error.contains("stop"), "{error}");
+
+    std::fs::remove_dir_all(cwd).unwrap();
+    std::fs::remove_dir_all(other).unwrap();
   }
 
   #[test]

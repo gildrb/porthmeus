@@ -42,6 +42,8 @@ p stop SESSION_ID --json
 
 The same canonical directory and exact command argv reuse one session, including waiting for an in-progress startup. The first launch's publication options, idle timeout, and foreground/detached lifetime remain unchanged; reusing a foreground session does not detach it. Different directories or argv create separate sessions. A target-only attachment also distinguishes its target and requested HTTPS port, and never owns the external server.
 
+Before spawning a command, Porthmeus also checks for a same-project process already running that command outside Porthmeus. If exactly one match is found, it adopts the process instead of starting a duplicate and publishes its routes; Porthmeus does not own or stop that process, so stop or idle expiry only unpublishes the routes. Multiple unrelated matches are reported with their PIDs; stop the extras or select one with `--target`. Explicit `--target` skips this automatic detection.
+
 ## Select ports and bound startup
 
 | Option | Behavior |
